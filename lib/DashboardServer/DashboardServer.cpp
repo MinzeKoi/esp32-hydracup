@@ -157,6 +157,19 @@ esp_err_t DashboardServer::_handleGet(httpd_req_t* request) {
         _sendJson(request, jsonString(doc)); cJSON_Delete(doc); return ESP_OK;
     }
     if (uri == "/api/auth/logout") { _sendJson(request, "{\"ok\":false,\"error\":\"method_not_allowed\"}", 405); return ESP_OK; }
+    if (uri == "/api/widget") {
+        const RuntimeSnapshot snapshot = _runtime ? _runtime->snapshot() : RuntimeSnapshot{};
+        cJSON* doc = cJSON_CreateObject(); cJSON_AddBoolToObject(doc, "ok", true);
+        cJSON_AddNumberToObject(doc, "today_total_ml", snapshot.todayTotalMl);
+        cJSON_AddNumberToObject(doc, "daily_goal_ml", snapshot.dailyGoalMl);
+        cJSON_AddNumberToObject(doc, "drink_count_today", snapshot.drinkCountToday);
+        cJSON_AddNumberToObject(doc, "last_drink_ml", snapshot.lastDrinkMl);
+        cJSON_AddStringToObject(doc, "last_drink_at", snapshot.lastDrinkAt);
+        cJSON_AddStringToObject(doc, "reminder_state", snapshot.reminderState);
+        cJSON_AddNumberToObject(doc, "next_reminder_sec", snapshot.nextReminderSec);
+        cJSON_AddStringToObject(doc, "cup_state_name", _cupStateStr(snapshot.cupState));
+        _sendJson(request, jsonString(doc)); cJSON_Delete(doc); return ESP_OK;
+    }
     if (uri == "/api/weight") {
         if (!_requireApiAuth(request, false)) return ESP_OK;
         const RuntimeSnapshot snapshot = _runtime ? _runtime->snapshot() : RuntimeSnapshot{};

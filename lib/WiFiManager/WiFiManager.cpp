@@ -44,6 +44,9 @@ bool WiFiManager::connectSTA(const std::string& ssid, const std::string& passwor
     config.sta.threshold.authmode = WIFI_AUTH_OPEN;
     if (esp_wifi_set_config(WIFI_IF_STA, &config) != ESP_OK || esp_wifi_start() != ESP_OK)
         return false;
+    esp_wifi_set_ps(WIFI_PS_NONE);
+    esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);
+    esp_wifi_set_max_tx_power(44); // 11 dBm: avoid ESP32-S3 RF distortion / power droop
 
     // Retry rather than fall back to the config portal on the first timeout. After a reset the
     // access point has usually not released the previous association yet, so one 10 s attempt
@@ -81,11 +84,14 @@ bool WiFiManager::startAP(const std::string& ssid, const std::string& password) 
     std::strncpy(reinterpret_cast<char*>(config.ap.ssid), ssid.c_str(), sizeof(config.ap.ssid));
     std::strncpy(reinterpret_cast<char*>(config.ap.password), password.c_str(), sizeof(config.ap.password));
     config.ap.ssid_len = static_cast<uint8_t>(std::min<size_t>(ssid.size(), sizeof(config.ap.ssid)));
-    config.ap.channel = 1;
+    config.ap.channel = 11;
     config.ap.max_connection = 4;
     config.ap.authmode = password.size() >= 8 ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
     if (config.ap.authmode == WIFI_AUTH_OPEN) config.ap.password[0] = '\0';
     if (esp_wifi_set_config(WIFI_IF_AP, &config) != ESP_OK || esp_wifi_start() != ESP_OK) return false;
+    esp_wifi_set_ps(WIFI_PS_NONE);
+    esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT20);
+    esp_wifi_set_max_tx_power(44); // 11 dBm: avoid ESP32-S3 RF distortion / power droop
     LOG_INFO(TAG, "AP started: %s IP=%s", _apSsid.c_str(), getAPIP().c_str());
     return true;
 }

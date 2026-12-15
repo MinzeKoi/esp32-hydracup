@@ -20,6 +20,7 @@
 #include "ReminderManager.h"
 #include "RuntimeCoordinator.h"
 #include "ScaleManager.h"
+#include "StorageLock.h"
 #include "TimeManager.h"
 #include "WiFiManager.h"
 #include "config.h"
@@ -31,6 +32,7 @@
 #include "freertos/task.h"
 #include "hal_log.h"
 #include "hal_time.h"
+#include "nvs.h"
 #include "nvs_flash.h"
 #include "version.h"
 
@@ -91,6 +93,29 @@ CloudAppliedSettings currentCloudSettings() {
     return settings;
 }
 
+bool isLogFsInitialized() {
+    uint8_t initialized = 0;
+    if (lockNvs()) {
+        nvs_handle_t handle = 0;
+        if (nvs_open("maint", NVS_READONLY, &handle) == ESP_OK) {
+            if (nvs_get_u8(handle, "logfs_init", &initialized) != ESP_OK) initialized = 0;
+            nvs_close(handle);
+        }
+        unlockNvs();
+    }
+    return initialized != 0;
+}
+
+void markLogFsInitialized() {
+    if (!lockNvs()) return;
+    nvs_handle_t handle = 0;
+    if (nvs_open("maint", NVS_READWRITE, &handle) == ESP_OK) {
+        if (nvs_set_u8(handle, "logfs_init", 1) == ESP_OK) nvs_commit(handle);
+        nvs_close(handle);
+    }
+    unlockNvs();
+}
+
 void mountFilesystems() {
     esp_vfs_littlefs_conf_t web = {};
     web.base_path = "/webfs"; web.partition_label = "webfs"; web.format_if_mount_failed = false; web.dont_mount = false;
@@ -100,8 +125,18 @@ void mountFilesystems() {
     esp_vfs_littlefs_conf_t log = {};
     log.base_path = "/logfs"; log.partition_label = "logfs"; log.format_if_mount_failed = false; log.dont_mount = false;
     result = esp_vfs_littlefs_register(&log);
-    if (result == ESP_OK) appState.logFsOk = true;
-    else LOG_WARN(TAG, "logfs mount failed: %s", esp_err_to_name(result));
+    if (result != ESP_OK && !isLogFsInitialized()) {
+        LOG_INFO(TAG, "logfs uninitialized; formatting partition on first boot");
+        result = esp_littlefs_format("logfs");
+        if (result == ESP_OK) result = esp_vfs_littlefs_register(&log);
+    }
+    if (result == ESP_OK) {
+        appState.logFsOk = true;
+        if (!isLogFsInitialized()) markLogFsInitialized();
+        LOG_INFO(TAG, "logfs mounted");
+    } else {
+        LOG_WARN(TAG, "logfs mount failed: %s", esp_err_to_name(result));
+    }
 }
 
 void replyControl(const ControlCommand& command, ControlResultStatus status) {

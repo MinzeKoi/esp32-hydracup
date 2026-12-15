@@ -44,23 +44,19 @@ void DailySummaryManager::update() {
     if (!_discord || !_detector || !_time || !_cfg || !_time->isSynced() ||
         !_detector->isPersistenceReady()) return;
     if (_stage != SettlementStage::IDLE) { _progressSettlement(); return; }
-    struct tm now = {};
-    if (!_time->getLocalTm(now)) return;
     const std::string today = _time->getDateString();
+    if (today.empty()) return;
     if (_detector->hasPreviousPeriodCounters()) {
         _beginSettlement(_detector->getRestoredPeriod(), today); return;
     }
-    if (now.tm_hour != 0 || _lastSettledKey == today) return;
-    _fire(now);
-}
-
-void DailySummaryManager::_fire(const struct tm& now) {
-    struct tm copy = now;
-    time_t value = mktime(&copy) - 86400;
-    struct tm yesterday = {};
-    localtime_r(&value, &yesterday);
-    char date[12]; strftime(date, sizeof(date), "%Y-%m-%d", &yesterday);
-    _beginSettlement(date, _time->getDateString());
+    if (_activeDate.empty()) {
+        _activeDate = today;
+        return;
+    }
+    if (today > _activeDate) {
+        if (_lastSettledKey != today) _beginSettlement(_activeDate, today);
+        else _activeDate = today;
+    }
 }
 
 void DailySummaryManager::_beginSettlement(const std::string& summaryDate,
@@ -88,6 +84,7 @@ void DailySummaryManager::_progressSettlement() {
     if (_stage != SettlementStage::WAIT_MARKER || !_markerDone.load()) return;
     if (!_markerOk.load()) { _stage = SettlementStage::WAIT_COUNTER; return; }
     _lastSettledKey = _pendingSettledKey;
+    _activeDate = _pendingSettledKey;
     _discord->notifyDailySummary(_pendingTotalMl, _pendingDrinkCount, _pendingSummaryDate);
     _stage = SettlementStage::IDLE;
 }

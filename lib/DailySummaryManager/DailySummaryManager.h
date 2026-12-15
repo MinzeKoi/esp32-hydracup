@@ -23,7 +23,6 @@ private:
     enum class SettlementStage : uint8_t { IDLE, WAIT_COUNTER, WAIT_MARKER };
     static void _markerTaskFunc(void* param);
     void _markerTaskLoop();
-    void _fire(const struct tm& now);
     void _beginSettlement(const std::string& summaryDate, const std::string& settledKey);
     void _progressSettlement();
 
@@ -31,6 +30,7 @@ private:
     DrinkDetector* _detector = nullptr;
     TimeManager* _time = nullptr;
     const AppConfig* _cfg = nullptr;
+    std::string _activeDate;
     std::string _lastSettledKey;
     SettlementStage _stage = SettlementStage::IDLE;
     float _pendingTotalMl = 0.0f;

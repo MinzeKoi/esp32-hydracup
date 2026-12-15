@@ -172,6 +172,7 @@ void DrinkDetector::update() {
 void DrinkDetector::resetDailyCounters() {
     const std::string today = _time && _time->isSynced() ? _time->getDateString() : "";
     _events.resetDailyCounters(today.empty() ? nullptr : today.c_str());
+    const bool clearLastDrinkAt = _deferredCurrentSnapshot.drinkCount == 0;
     if (_deferredCurrentSnapshot.drinkCount > 0 || _deferredCurrentSnapshot.totalMl > 0.0f) {
         _events.mergeSnapshot(_deferredCurrentSnapshot, today.c_str());
         _deferredCurrentSnapshot = DrinkCounterSnapshot{};
@@ -179,6 +180,7 @@ void DrinkDetector::resetDailyCounters() {
     if (_state) {
         _state->todayTotalMl = _events.getTodayTotalMl(); _state->lastDrinkMl = _events.getLastDrinkMl();
         _state->drinkCountToday = _events.getDrinkCountToday();
+        if (clearLastDrinkAt) _state->lastDrinkAt[0] = '\0';
     }
     _restoreStatus = DrinkCounterLoadStatus::CURRENT_PERIOD;
     LOG_INFO(TAG, "daily counters reset");

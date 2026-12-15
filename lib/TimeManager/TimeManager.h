@@ -18,10 +18,12 @@ public:
 
 private:
     static constexpr uint32_t RESYNC_INTERVAL_MS = 12UL * 60UL * 60UL * 1000UL;
+    static constexpr uint32_t UNSYNCED_RETRY_INTERVAL_MS = 60UL * 1000UL;
     int _tzOffsetSec = 8 * 3600;
     int _dstOffsetSec = 0;
     std::string _ntpServer1;
     std::string _ntpServer2;
+    std::string _ntpFallback;
     bool _initialized = false;
     uint32_t _lastSyncMs = 0;
 };

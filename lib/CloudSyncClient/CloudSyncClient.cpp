@@ -1,4 +1,5 @@
 #include "CloudSyncClient.h"
+#include "ProtocolCore.h"
 
 #include <algorithm>
 #include <cmath>
@@ -77,31 +78,7 @@ bool validHistoryMonth(const char* value) {
 }
 
 bool validHistoryTimestamp(const char* value, const std::string& month, const char* today) {
-    if (!value || std::strlen(value) != 25 || value[4] != '-' || value[7] != '-' ||
-        value[10] != 'T' || value[13] != ':' || value[16] != ':' ||
-        (value[19] != '+' && value[19] != '-') || value[22] != ':' ||
-        std::strncmp(value, month.c_str(), 7) != 0 ||
-        (today && std::strncmp(value, today, 10) >= 0)) return false;
-    for (size_t index = 0; index < 25; ++index) {
-        if (index == 4 || index == 7 || index == 10 || index == 13 || index == 16 ||
-            index == 19 || index == 22) continue;
-        if (value[index] < '0' || value[index] > '9') return false;
-    }
-    const int year = (value[0] - '0') * 1000 + (value[1] - '0') * 100 +
-                     (value[2] - '0') * 10 + value[3] - '0';
-    const int monthNumber = (value[5] - '0') * 10 + value[6] - '0';
-    const int day = (value[8] - '0') * 10 + value[9] - '0';
-    static constexpr uint8_t DAYS_BY_MONTH[] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
-    if (year < 2021 || monthNumber < 1 || monthNumber > 12) return false;
-    int maxDay = DAYS_BY_MONTH[monthNumber - 1];
-    if (monthNumber == 2 && (year % 400 == 0 || (year % 4 == 0 && year % 100 != 0))) ++maxDay;
-    const int hour = (value[11] - '0') * 10 + value[12] - '0';
-    const int minute = (value[14] - '0') * 10 + value[15] - '0';
-    const int second = (value[17] - '0') * 10 + value[18] - '0';
-    const int offsetHour = (value[20] - '0') * 10 + value[21] - '0';
-    const int offsetMinute = (value[23] - '0') * 10 + value[24] - '0';
-    return day >= 1 && day <= maxDay && hour <= 23 && minute <= 59 && second <= 59 &&
-           offsetHour <= 14 && offsetMinute <= 59;
+    return proto_is_valid_history_timestamp(value, month, today);
 }
 
 bool currentLocalDate(char value[11]) {
@@ -830,8 +807,9 @@ bool CloudSyncClient::_applyResponse(const std::string& response, uint64_t maxSe
     if (!root) return false;
     bool ok = true;
     cJSON* acked = cJSON_GetObjectItemCaseSensitive(root, "ackedThroughSeq");
-    if (!cJSON_IsNumber(acked) || acked->valuedouble < _ackedSequence ||
-        acked->valuedouble > maxSentSequence) {
+    if (!cJSON_IsNumber(acked) || !std::isfinite(acked->valuedouble) ||
+        acked->valuedouble < static_cast<double>(_ackedSequence) ||
+        acked->valuedouble > static_cast<double>(maxSentSequence)) {
         ok = false;
     } else {
         const uint64_t acknowledged = static_cast<uint64_t>(acked->valuedouble);
@@ -877,18 +855,27 @@ bool CloudSyncClient::_applyResponse(const std::string& response, uint64_t maxSe
             !cJSON_IsString(type) || !type->valuestring) continue;
         std::strncpy(command.id, id->valuestring, sizeof(command.id) - 1);
         command.type = _commandType(type->valuestring);
-        command.revision = cJSON_IsNumber(revision) && revision->valuedouble >= 0
-                               ? static_cast<uint32_t>(revision->valuedouble) : 0;
+        uint32_t parsedRevision = 0;
+        command.revision = (cJSON_IsNumber(revision) &&
+                            proto_safe_double_to_u32(revision->valuedouble, parsedRevision))
+                               ? parsedRevision : 0;
         if (command.type == CloudCommandType::SET_SETTINGS && cJSON_IsObject(value)) {
             cJSON* enabled = cJSON_GetObjectItemCaseSensitive(value, "reminderEnabled");
             cJSON* interval = cJSON_GetObjectItemCaseSensitive(value, "reminderIntervalMin");
             cJSON* goal = cJSON_GetObjectItemCaseSensitive(value, "dailyGoalMl");
-            if (!cJSON_IsBool(enabled) || !cJSON_IsNumber(interval) || !cJSON_IsNumber(goal)) continue;
+            uint32_t parsedInterval = 0;
+            uint32_t parsedGoal = 0;
+            if (!cJSON_IsBool(enabled) ||
+                !cJSON_IsNumber(interval) || !proto_safe_double_to_u32(interval->valuedouble, parsedInterval) ||
+                !cJSON_IsNumber(goal) || !proto_safe_double_to_u32(goal->valuedouble, parsedGoal)) continue;
             command.reminderEnabled = cJSON_IsTrue(enabled);
-            command.reminderIntervalMin = static_cast<uint32_t>(interval->valuedouble);
-            command.dailyGoalMl = static_cast<uint32_t>(goal->valuedouble);
+            command.reminderIntervalMin = parsedInterval;
+            command.dailyGoalMl = parsedGoal;
         } else {
-            command.uintValue = cJSON_IsNumber(value) ? static_cast<uint32_t>(value->valuedouble) : 0;
+            uint32_t parsedValue = 0;
+            command.uintValue = (cJSON_IsNumber(value) &&
+                                 proto_safe_double_to_u32(value->valuedouble, parsedValue))
+                                    ? parsedValue : 0;
             command.boolValue = cJSON_IsBool(value) && cJSON_IsTrue(value);
         }
         if (cJSON_IsString(untilDate) && untilDate->valuestring) {

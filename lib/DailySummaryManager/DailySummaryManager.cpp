@@ -1,4 +1,5 @@
 #include "DailySummaryManager.h"
+#include "ProtocolCore.h"
 
 #include <cstring>
 
@@ -49,13 +50,23 @@ void DailySummaryManager::update() {
     if (_detector->hasPreviousPeriodCounters()) {
         _beginSettlement(_detector->getRestoredPeriod(), today); return;
     }
-    if (_activeDate.empty()) {
-        _activeDate = today;
-        return;
-    }
-    if (today > _activeDate) {
-        if (_lastSettledKey != today) _beginSettlement(_activeDate, today);
-        else _activeDate = today;
+    const DailyRolloverAction action =
+        proto_evaluate_daily_rollover(_activeDate, today, _lastSettledKey);
+    switch (action) {
+        case DailyRolloverAction::INIT_ACTIVE_DATE:
+        case DailyRolloverAction::ADVANCE_WITHOUT_SETTLE:
+            _activeDate = today;
+            break;
+        case DailyRolloverAction::SETTLE_AND_ADVANCE:
+            _beginSettlement(_activeDate, today);
+            break;
+        case DailyRolloverAction::REANCHOR_ON_CLOCK_ROLLBACK:
+            LOG_WARN("DailySummary", "clock rolled back %s -> %s; re-anchoring active date",
+                     _activeDate.c_str(), today.c_str());
+            _activeDate = today;
+            break;
+        case DailyRolloverAction::NONE:
+            break;
     }
 }
 

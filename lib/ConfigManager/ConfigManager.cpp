@@ -1,5 +1,6 @@
 #include "ConfigManager.h"
 
+#include <cmath>
 #include <cstring>
 
 #include "config.h"
@@ -42,7 +43,7 @@ float readFloat(nvs_handle_t handle, const char* key, float fallback) {
     float result = fallback;
     size_t length = sizeof(result);
     if (nvs_get_blob(handle, key, &result, &length) != ESP_OK ||
-        length != sizeof(result)) return fallback;
+        length != sizeof(result) || !std::isfinite(result)) return fallback;
     return result;
 }
 
@@ -168,6 +169,13 @@ void ConfigManager::load(AppConfig& cfg) {
 
     nvs_close(handle);
     unlockNvs();
+    if (!std::isfinite(cfg.calibrationFactor) || cfg.calibrationFactor == 0.0f) {
+        cfg.calibrationFactor = 1.0f;
+    }
+    if (cfg.minDrinkDeltaMl <= 0.0f || cfg.maxDrinkDeltaMl < cfg.minDrinkDeltaMl) {
+        cfg.minDrinkDeltaMl = DEFAULT_MIN_DRINK_ML;
+        cfg.maxDrinkDeltaMl = DEFAULT_MAX_DRINK_ML;
+    }
     _ensureCloudIdentity(cfg);
     LOG_INFO(TAG, "configuration loaded");
 }

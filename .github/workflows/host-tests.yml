@@ -1,0 +1,38 @@
+name: Host Tests & Static Checks
+
+on:
+  push:
+    branches: [main, "overnight/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  host-unit-tests:
+    name: Host C++17 Unit Tests (ASan/UBSan) & WebUI Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run host-side C++17 unit tests with ASan + UBSan
+        env:
+          CXX: g++
+          ENABLE_SANITIZERS: "1"
+        run: ./scripts/run_host_tests.sh
+
+      - name: Strict static warning audit on pure host modules
+        run: |
+          g++ -std=c++17 -fsyntax-only -Wall -Wextra -Werror -Wshadow \
+            -Ilib/DrinkDetectorCore \
+            -Ilib/ReminderCore \
+            -Ilib/HttpValidation \
+            -Ilib/ProtocolCore \
+            lib/DrinkDetectorCore/DrinkDetectorCore.cpp \
+            lib/ReminderCore/ReminderCore.cpp \
+            lib/HttpValidation/HttpValidation.cpp \
+            lib/ProtocolCore/ProtocolCore.cpp

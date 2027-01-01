@@ -161,6 +161,32 @@ void test_wraparound_elapsed_is_supported() {
                           static_cast<int>(core.state()));
 }
 
+
+void test_zero_interval_and_zero_snooze_guards() {
+    ReminderCore core;
+    core.init(0, true, 100);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(ReminderState::DISABLED),
+                          static_cast<int>(core.state()));
+    core.update(200, true);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(ReminderState::DISABLED),
+                          static_cast<int>(core.state()));
+
+    core.init(60000, true, 0);
+    core.update(100, true);
+    core.snooze(0, 200, true);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(ReminderState::COUNTING),
+                          static_cast<int>(core.state()));
+}
+
+void test_remaining_ms_handles_uint32_wraparound_without_underflow() {
+    ReminderCore core;
+    core.init(5000, true, 0xFFFFF000u);
+    core.update(0xFFFFF000u, true);
+    TEST_ASSERT_EQUAL_UINT32(3000, core.remainingMs(0xFFFFF000u + 2000u));
+    // Across 32-bit wraparound: elapsed = 0x00000388 - 0xFFFFF000 = 0x1388 = 5000ms.
+    TEST_ASSERT_EQUAL_UINT32(0, core.remainingMs(0x00000388u));
+}
+
 }  // namespace
 
 int main(int, char**) {
@@ -175,5 +201,7 @@ int main(int, char**) {
     RUN_TEST(test_cup_away_at_expiry_waits_for_stable_return);
     RUN_TEST(test_pause_today_survives_disabled_state_and_drink);
     RUN_TEST(test_wraparound_elapsed_is_supported);
+    RUN_TEST(test_zero_interval_and_zero_snooze_guards);
+    RUN_TEST(test_remaining_ms_handles_uint32_wraparound_without_underflow);
     return UNITY_END();
 }

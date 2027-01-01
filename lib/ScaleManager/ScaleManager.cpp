@@ -18,9 +18,9 @@ portMUX_TYPE hx711Mux = portMUX_INITIALIZER_UNLOCKED;
 
 void ScaleManager::init(float calibFactor, long tareOffset,
                         float stableToleranceG, uint32_t stableDurationMs) {
-    _calibFactor = calibFactor;
+    _calibFactor = (std::isfinite(calibFactor) && calibFactor != 0.0f) ? calibFactor : 1.0f;
     _tareOffset = tareOffset;
-    _stableToleranceG = stableToleranceG;
+    _stableToleranceG = (std::isfinite(stableToleranceG) && stableToleranceG > 0.0f) ? stableToleranceG : 3.0f;
     _stableDurationMs = stableDurationMs;
     gpio_config_t dout = {};
     dout.pin_bit_mask = 1ULL << PIN_HX711_DOUT;
@@ -143,15 +143,18 @@ void ScaleManager::_finishTare() {
 }
 
 void ScaleManager::setCalibrationFactor(float factor) {
+    if (!std::isfinite(factor) || factor == 0.0f) return;
     _calibFactor = factor;
     _recalcWeight();
 }
 
 float ScaleManager::calibrateWithKnownWeight(float knownGrams) {
-    if (knownGrams <= 0.0f || _rawAvg == 0) return _calibFactor;
+    if (!std::isfinite(knownGrams) || knownGrams <= 0.0f || _ringFilled == 0) return _calibFactor;
     const long netRaw = _rawAvg - _tareOffset;
     if (netRaw == 0) return _calibFactor;
-    _calibFactor = static_cast<float>(netRaw) / knownGrams;
+    const float nextFactor = static_cast<float>(netRaw) / knownGrams;
+    if (!std::isfinite(nextFactor) || nextFactor == 0.0f) return _calibFactor;
+    _calibFactor = nextFactor;
     _recalcWeight();
     LOG_INFO(TAG, "calibration factor=%.4f weight=%.1f", _calibFactor, _weightGrams);
     return _calibFactor;
@@ -167,8 +170,12 @@ void ScaleManager::_updateAverage(long raw) {
 }
 
 void ScaleManager::_recalcWeight() {
-    _weightGrams = _calibFactor == 0.0f ? 0.0f :
-        static_cast<float>(_rawAvg - _tareOffset) / _calibFactor;
+    if (!std::isfinite(_calibFactor) || _calibFactor == 0.0f) {
+        _weightGrams = 0.0f;
+        return;
+    }
+    const float computed = static_cast<float>(_rawAvg - _tareOffset) / _calibFactor;
+    _weightGrams = std::isfinite(computed) ? computed : 0.0f;
 }
 
 void ScaleManager::_updateStability() {

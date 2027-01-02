@@ -330,7 +330,9 @@ bool proto_format_posix_tz(int offsetSeconds, int daylightSeconds, char* out, si
     const char sign = total >= 0 ? '-' : '+';
     const uint32_t absSec = static_cast<uint32_t>(total >= 0 ? total : -total);
     const int n = std::snprintf(out, outSize, "UTC%c%02u:%02u",
-                                sign, absSec / 3600u, (absSec % 3600u) / 60u);
+                                sign,
+                                static_cast<unsigned int>(absSec / 3600u),
+                                static_cast<unsigned int>((absSec % 3600u) / 60u));
     if (n <= 0 || static_cast<size_t>(n) >= outSize) {
         out[0] = '\0';
         return false;
@@ -344,7 +346,9 @@ bool proto_format_iso_tz_offset(int offsetSeconds, int daylightSeconds, char* ou
     const char sign = total >= 0 ? '+' : '-';
     const uint32_t absSec = static_cast<uint32_t>(total >= 0 ? total : -total);
     const int n = std::snprintf(out, outSize, "%c%02u:%02u",
-                                sign, absSec / 3600u, (absSec % 3600u) / 60u);
+                                sign,
+                                static_cast<unsigned int>(absSec / 3600u),
+                                static_cast<unsigned int>((absSec % 3600u) / 60u));
     if (n <= 0 || static_cast<size_t>(n) >= outSize) {
         out[0] = '\0';
         return false;

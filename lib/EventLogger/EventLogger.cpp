@@ -14,7 +14,7 @@ void EventLogger::init(bool fsOk) {
     _fsMutex = xSemaphoreCreateMutex();
     _queue = xQueueCreate(8, sizeof(LogMessage));
     if (!_fsOk || !_fsMutex || !_queue ||
-        xTaskCreate(_taskFunc, "storage_log", 3072, this, 1, &_taskHandle) != pdPASS) {
+        xTaskCreate(_taskFunc, "storage_log", 4096, this, 1, &_taskHandle) != pdPASS) {
         _fsOk = false;
         LOG_WARN("EventLog", "worker unavailable; logging disabled");
         return;

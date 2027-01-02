@@ -101,6 +101,11 @@ void test_cloud_origin_rejects_query_fragment_control_and_exact_limit() {
     TEST_ASSERT_FALSE(http_normalize_cloud_origin("https://" ".example.com", out));
     TEST_ASSERT_FALSE(http_normalize_cloud_origin("https://" "example.com:abc", out));
     TEST_ASSERT_FALSE(http_normalize_cloud_origin("https://" "example.com:-1", out));
+    TEST_ASSERT_FALSE(http_normalize_cloud_origin("https://" "example.com\x01", out));
+    TEST_ASSERT_FALSE(http_normalize_cloud_origin("https://" "exa\x01mple.com", out));
+    TEST_ASSERT_FALSE(http_normalize_cloud_origin("https://" "example.com:44\x01", out));
+    TEST_ASSERT_FALSE(http_normalize_cloud_origin("\x01https://" "example.com", out));
+    TEST_ASSERT_FALSE(http_normalize_cloud_origin("https://" "example.com\nfoo", out));
 
     // Exact boundary: 191 chars allowed, 192 chars rejected.
     const std::string maxOk = "https://" + std::string(60, 'a') + "." +

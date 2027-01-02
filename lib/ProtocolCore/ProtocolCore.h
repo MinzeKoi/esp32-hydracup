@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <string>
 
 enum class DailyRolloverAction : uint8_t {
@@ -71,3 +72,21 @@ bool proto_format_widget_json(const ProtoWidgetPayload& payload, char* out, size
 // to the valid UTC-12:00..UTC+14:00 range.
 bool proto_format_posix_tz(int offsetSeconds, int daylightSeconds, char* out, size_t outSize);
 bool proto_format_iso_tz_offset(int offsetSeconds, int daylightSeconds, char* out, size_t outSize);
+
+enum class ProtoLineReadStatus : uint8_t {
+    END_OF_FILE,
+    OK,
+    OVERFLOW_LINE,
+    CONTAINS_NUL
+};
+
+// Reads one bounded JSONL line from `file` without relying on fgets/strlen.
+// Strips trailing '\r'/'\n'. On embedded NUL or line overflow (> bufSize - 1 content bytes),
+// drains through '\n' or EOF so the next valid record is never swallowed, clears `buf`,
+// and returns CONTAINS_NUL or OVERFLOW_LINE.
+ProtoLineReadStatus proto_read_bounded_jsonl_line(std::FILE* file, char* buf, size_t bufSize,
+                                                  size_t* outLen = nullptr);
+
+// Zero-allocation fallback extractor for a top-level unsigned integer "seq" field from a
+// structurally valid JSON object (used when cJSON_Parse fails under transient heap pressure).
+bool proto_extract_json_u64_seq(const char* line, size_t len, uint64_t& out);

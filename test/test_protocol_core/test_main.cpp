@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -241,13 +242,17 @@ void test_safe_double_to_u64_guards_boundaries_and_non_finite() {
     TEST_ASSERT_TRUE(proto_safe_double_to_u64(9007199254740992.0, out));
     TEST_ASSERT_TRUE(out == 9007199254740992ULL);
 
-    // 2^64 must be rejected (out of uint64_t range).
+    // 2^64 and fractional values must be rejected (leaving `out` unchanged).
+    out = 77;
     TEST_ASSERT_FALSE(proto_safe_double_to_u64(18446744073709551616.0, out));
+    TEST_ASSERT_FALSE(proto_safe_double_to_u64(1.9, out));
+    TEST_ASSERT_FALSE(proto_safe_double_to_u64(0.5, out));
     TEST_ASSERT_FALSE(proto_safe_double_to_u64(-0.1, out));
     TEST_ASSERT_FALSE(proto_safe_double_to_u64(-1.0, out));
     TEST_ASSERT_FALSE(proto_safe_double_to_u64(std::numeric_limits<double>::quiet_NaN(), out));
     TEST_ASSERT_FALSE(proto_safe_double_to_u64(std::numeric_limits<double>::infinity(), out));
     TEST_ASSERT_FALSE(proto_safe_double_to_u64(-std::numeric_limits<double>::infinity(), out));
+    TEST_ASSERT_TRUE(out == 77ULL);
 }
 
 void test_json_string_escaping_and_truncation_safety() {
@@ -330,6 +335,7 @@ void test_format_widget_json_sanitizes_and_escapes_payload() {
     TEST_ASSERT_TRUE(std::strstr(out, "\"today_total_ml\":0,") != nullptr);
     TEST_ASSERT_TRUE(std::strstr(out, "\"last_drink_ml\":0,") != nullptr);
     TEST_ASSERT_TRUE(std::strstr(out, "x\\\",\\\"injected\\\":true") != nullptr);
+    TEST_ASSERT_TRUE(std::strstr(out, "\"reminder_state\":\"alert\\nline\"") != nullptr);
     TEST_ASSERT_TRUE(std::strstr(out, "\"cup_state_name\":\"unknown\"") != nullptr);
 
     // Undersized output buffer fails cleanly.
@@ -372,6 +378,155 @@ void test_tz_formatters_clamp_and_prevent_signed_overflow() {
     TEST_ASSERT_FALSE(proto_format_iso_tz_offset(0, 0, tiny, sizeof(tiny)));
 }
 
+void test_read_bounded_jsonl_line_boundaries_and_nul_handling() {
+    std::FILE* file = std::tmpfile();
+    TEST_ASSERT_TRUE(file != nullptr);
+
+    auto writeStr = [&](const std::string& data) {
+        TEST_ASSERT_EQUAL_UINT32(static_cast<uint32_t>(data.size()),
+                                 static_cast<uint32_t>(std::fwrite(data.data(), 1, data.size(), file)));
+    };
+    const std::string sentinel = "{\"ok\":1}";
+
+    writeStr(std::string(253, 'a') + "\r\n" + sentinel + "\n");
+    writeStr(std::string(254, 'b') + "\n" + sentinel + "\n");
+    writeStr(std::string(254, 'c') + "\r\n" + sentinel + "\n");
+    writeStr(std::string(255, 'd') + "\n" + sentinel + "\n");
+    writeStr(std::string(255, 'e') + "\r\n" + sentinel + "\n");
+    writeStr(std::string(255, 'f') + "\rx\n" + sentinel + "\n");
+    writeStr(std::string(512, 'g') + "\n" + sentinel + "\n");
+    writeStr(std::string("{\"ok\":2}") + '\0' + "garbage\n" + sentinel + "\n");
+    writeStr(std::string(1, '\0') + "\n" + sentinel + "\n");
+    writeStr(std::string(255, 'h') + '\0' + "tail\n" + sentinel + "\n");
+    writeStr("\r\n" + sentinel + "\n");
+    writeStr(sentinel);  // EOF without newline
+
+    std::rewind(file);
+    char buf[256] = {};
+    size_t len = 0;
+
+    auto expectSentinel = [&]() {
+        TEST_ASSERT_EQUAL_INT(static_cast<int>(ProtoLineReadStatus::OK),
+                              static_cast<int>(proto_read_bounded_jsonl_line(file, buf, sizeof(buf), &len)));
+        TEST_ASSERT_EQUAL_UINT32(static_cast<uint32_t>(sentinel.size()), static_cast<uint32_t>(len));
+        TEST_ASSERT_EQUAL_STRING(sentinel.c_str(), buf);
+    };
+
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(ProtoLineReadStatus::OK),
+                          static_cast<int>(proto_read_bounded_jsonl_line(file, buf, sizeof(buf), &len)));
+    TEST_ASSERT_EQUAL_UINT32(253u, static_cast<uint32_t>(len));
+    expectSentinel();
+
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(ProtoLineReadStatus::OK),
+                          static_cast<int>(proto_read_bounded_jsonl_line(file, buf, sizeof(buf), &len)));
+    TEST_ASSERT_EQUAL_UINT32(254u, static_cast<uint32_t>(len));
+    expectSentinel();
+
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(ProtoLineReadStatus::OK),
+                          static_cast<int>(proto_read_bounded_jsonl_line(file, buf, sizeof(buf), &len)));
+    TEST_ASSERT_EQUAL_UINT32(254u, static_cast<uint32_t>(len));
+    expectSentinel();
+
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(ProtoLineReadStatus::OK),
+                          static_cast<int>(proto_read_bounded_jsonl_line(file, buf, sizeof(buf), &len)));
+    TEST_ASSERT_EQUAL_UINT32(255u, static_cast<uint32_t>(len));
+    expectSentinel();
+
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(ProtoLineReadStatus::OK),
+                          static_cast<int>(proto_read_bounded_jsonl_line(file, buf, sizeof(buf), &len)));
+    TEST_ASSERT_EQUAL_UINT32(255u, static_cast<uint32_t>(len));
+    expectSentinel();
+
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(ProtoLineReadStatus::OVERFLOW_LINE),
+                          static_cast<int>(proto_read_bounded_jsonl_line(file, buf, sizeof(buf), &len)));
+    TEST_ASSERT_EQUAL_UINT32(0u, static_cast<uint32_t>(len));
+    TEST_ASSERT_TRUE(buf[0] == '\0');
+    expectSentinel();
+
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(ProtoLineReadStatus::OVERFLOW_LINE),
+                          static_cast<int>(proto_read_bounded_jsonl_line(file, buf, sizeof(buf), &len)));
+    expectSentinel();
+
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(ProtoLineReadStatus::CONTAINS_NUL),
+                          static_cast<int>(proto_read_bounded_jsonl_line(file, buf, sizeof(buf), &len)));
+    TEST_ASSERT_EQUAL_UINT32(0u, static_cast<uint32_t>(len));
+    TEST_ASSERT_TRUE(buf[0] == '\0');
+    expectSentinel();
+
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(ProtoLineReadStatus::CONTAINS_NUL),
+                          static_cast<int>(proto_read_bounded_jsonl_line(file, buf, sizeof(buf), &len)));
+    expectSentinel();
+
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(ProtoLineReadStatus::CONTAINS_NUL),
+                          static_cast<int>(proto_read_bounded_jsonl_line(file, buf, sizeof(buf), &len)));
+    expectSentinel();
+
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(ProtoLineReadStatus::OK),
+                          static_cast<int>(proto_read_bounded_jsonl_line(file, buf, sizeof(buf), &len)));
+    TEST_ASSERT_EQUAL_UINT32(0u, static_cast<uint32_t>(len));
+    expectSentinel();
+
+    expectSentinel();
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(ProtoLineReadStatus::END_OF_FILE),
+                          static_cast<int>(proto_read_bounded_jsonl_line(file, buf, sizeof(buf), &len)));
+    std::fclose(file);
+
+    // Overflow at EOF without trailing newline.
+    std::FILE* overflowEof = std::tmpfile();
+    TEST_ASSERT_TRUE(overflowEof != nullptr);
+    const std::string noNlOverflow(256, 'z');
+    TEST_ASSERT_EQUAL_UINT32(256u, static_cast<uint32_t>(
+        std::fwrite(noNlOverflow.data(), 1, noNlOverflow.size(), overflowEof)));
+    std::rewind(overflowEof);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(ProtoLineReadStatus::OVERFLOW_LINE),
+                          static_cast<int>(proto_read_bounded_jsonl_line(overflowEof, buf, sizeof(buf), &len)));
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(ProtoLineReadStatus::END_OF_FILE),
+                          static_cast<int>(proto_read_bounded_jsonl_line(overflowEof, buf, sizeof(buf), &len)));
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(ProtoLineReadStatus::END_OF_FILE),
+                          static_cast<int>(proto_read_bounded_jsonl_line(nullptr, buf, sizeof(buf), &len)));
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(ProtoLineReadStatus::END_OF_FILE),
+                          static_cast<int>(proto_read_bounded_jsonl_line(overflowEof, buf, 1, &len)));
+    std::fclose(overflowEof);
+}
+
+void test_extract_json_u64_seq_valid_and_corrupt() {
+    auto extract = [](const char* text, uint64_t& value) -> bool {
+        return proto_extract_json_u64_seq(text, std::strlen(text), value);
+    };
+    uint64_t value = 0;
+
+    TEST_ASSERT_TRUE(extract(
+        "{\"seq\":42,\"type\":\"drink\",\"occurredAt\":null,\"uptimeMs\":100,\"amountMl\":50}", value));
+    TEST_ASSERT_TRUE(value == 42ULL);
+
+    TEST_ASSERT_TRUE(extract("{\"meta\":{\"seq\":999},\"note\":\"\\\"seq\\\":7\",\"seq\": 43 }", value));
+    TEST_ASSERT_TRUE(value == 43ULL);
+
+    TEST_ASSERT_TRUE(extract("{\"seq\":1e16,\"arr\":[1,true,false,null,{\"a\":\"\\u0041\"}]}", value));
+    TEST_ASSERT_TRUE(value == 10000000000000000ULL);
+
+    TEST_ASSERT_TRUE(extract("{\"seq\":42.0}", value));
+    TEST_ASSERT_TRUE(value == 42ULL);
+
+    TEST_ASSERT_TRUE(extract("{\"seq\":18446744073709551615}", value));
+    TEST_ASSERT_TRUE(value == std::numeric_limits<uint64_t>::max());
+
+    TEST_ASSERT_FALSE(extract("{\"seq\":42.5}", value));
+    TEST_ASSERT_FALSE(extract("{\"seq\":-1}", value));
+    TEST_ASSERT_FALSE(extract("{\"seq\":\"42\"}", value));
+    TEST_ASSERT_FALSE(extract("{\"seq\":1,\"seq\":2}", value));
+    TEST_ASSERT_FALSE(extract("{\"type\":\"drink\"}", value));
+    TEST_ASSERT_FALSE(extract("{\"seq\":42,\"type\":\"drin", value));
+    TEST_ASSERT_FALSE(extract("{\"seq\":42,\"bad\":bad}", value));
+    TEST_ASSERT_FALSE(extract("{\"seq\":42,}", value));
+    TEST_ASSERT_FALSE(extract("{\"seq\":42} trailing", value));
+    TEST_ASSERT_FALSE(extract("{\"seq\":42,\"s\":\"a\x01b\"}", value));
+    TEST_ASSERT_FALSE(extract("{\"seq\":18446744073709551616}", value));
+    TEST_ASSERT_FALSE(extract("{\"seq\":42,\"x\":{]}", value));
+    TEST_ASSERT_FALSE(extract("garbage", value));
+    TEST_ASSERT_FALSE(proto_extract_json_u64_seq(nullptr, 0, value));
+}
+
 }  // namespace
 
 int main(int, char**) {
@@ -391,5 +546,7 @@ int main(int, char**) {
     RUN_TEST(test_format_drink_log_line_sanitizes_floats_escapes_ts_and_guards_buffer);
     RUN_TEST(test_format_widget_json_sanitizes_and_escapes_payload);
     RUN_TEST(test_tz_formatters_clamp_and_prevent_signed_overflow);
+    RUN_TEST(test_read_bounded_jsonl_line_boundaries_and_nul_handling);
+    RUN_TEST(test_extract_json_u64_seq_valid_and_corrupt);
     return UNITY_END();
 }

@@ -1,8 +1,11 @@
 #include "ProtocolCore.h"
 
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <limits>
 
 namespace {
 
@@ -204,8 +207,11 @@ bool proto_safe_double_to_u32(double value, uint32_t& out) {
 }
 
 bool proto_safe_double_to_u64(double value, uint64_t& out) {
-    // 2^64 is the smallest double outside uint64_t range; any finite double < 2^64 is safe.
-    if (!std::isfinite(value) || value < 0.0 || value >= 18446744073709551616.0) return false;
+    // 2^64 is the smallest double outside uint64_t range; any finite integer double < 2^64 is safe.
+    if (!std::isfinite(value) || value < 0.0 || value >= 18446744073709551616.0 ||
+        std::trunc(value) != value) {
+        return false;
+    }
     out = static_cast<uint64_t>(value);
     return true;
 }
@@ -353,5 +359,352 @@ bool proto_format_iso_tz_offset(int offsetSeconds, int daylightSeconds, char* ou
         out[0] = '\0';
         return false;
     }
+    return true;
+}
+
+namespace {
+
+void drainToLineEnd(std::FILE* file) {
+    int ch = 0;
+    while ((ch = std::fgetc(file)) != EOF && ch != '\n') {}
+}
+
+bool isJsonWs(char ch) {
+    return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
+}
+
+void skipJsonWs(const char* text, size_t len, size_t& pos) {
+    while (pos < len && isJsonWs(text[pos])) ++pos;
+}
+
+bool parseJsonStringSpan(const char* text, size_t len, size_t& pos,
+                         size_t& contentStart, size_t& contentEnd, bool& hadEscape) {
+    if (pos >= len || text[pos] != '"') return false;
+    ++pos;
+    contentStart = pos;
+    hadEscape = false;
+    while (pos < len) {
+        const unsigned char ch = static_cast<unsigned char>(text[pos]);
+        if (ch == '"') {
+            contentEnd = pos;
+            ++pos;
+            return true;
+        }
+        if (ch < 0x20u) return false;
+        if (ch == '\\') {
+            hadEscape = true;
+            ++pos;
+            if (pos >= len) return false;
+            const char esc = text[pos++];
+            switch (esc) {
+                case '"': case '\\': case '/': case 'b':
+                case 'f': case 'n': case 'r': case 't':
+                    break;
+                case 'u':
+                    for (int i = 0; i < 4; ++i) {
+                        if (pos >= len || !isHexChar(text[pos++])) return false;
+                    }
+                    break;
+                default:
+                    return false;
+            }
+            continue;
+        }
+        ++pos;
+    }
+    return false;
+}
+
+bool scanJsonNumberSpan(const char* text, size_t len, size_t& pos,
+                        bool& isNegative, bool& isInteger) {
+    if (pos >= len) return false;
+    isNegative = false;
+    isInteger = true;
+    if (text[pos] == '-') {
+        isNegative = true;
+        ++pos;
+        if (pos >= len) return false;
+    }
+    if (text[pos] == '0') {
+        ++pos;
+    } else if (isAsciiDigit(text[pos])) {
+        while (pos < len && isAsciiDigit(text[pos])) ++pos;
+    } else {
+        return false;
+    }
+    if (pos < len && text[pos] == '.') {
+        isInteger = false;
+        ++pos;
+        if (pos >= len || !isAsciiDigit(text[pos])) return false;
+        while (pos < len && isAsciiDigit(text[pos])) ++pos;
+    }
+    if (pos < len && (text[pos] == 'e' || text[pos] == 'E')) {
+        isInteger = false;
+        ++pos;
+        if (pos < len && (text[pos] == '+' || text[pos] == '-')) ++pos;
+        if (pos >= len || !isAsciiDigit(text[pos])) return false;
+        while (pos < len && isAsciiDigit(text[pos])) ++pos;
+    }
+    return true;
+}
+
+bool parseNonNegJsonU64(const char* text, size_t len, size_t& pos, uint64_t& out) {
+    const size_t start = pos;
+    bool isNegative = false;
+    bool isInteger = true;
+    if (!scanJsonNumberSpan(text, len, pos, isNegative, isInteger) || isNegative) return false;
+    const size_t numLen = pos - start;
+    if (isInteger) {
+        uint64_t value = 0;
+        for (size_t i = start; i < pos; ++i) {
+            const uint64_t digit = static_cast<uint64_t>(text[i] - '0');
+            if (value > (std::numeric_limits<uint64_t>::max() - digit) / 10u) return false;
+            value = value * 10u + digit;
+        }
+        out = value;
+        return true;
+    }
+    if (numLen >= 64) return false;
+    char numBuf[64] = {};
+    std::memcpy(numBuf, text + start, numLen);
+    errno = 0;
+    char* end = nullptr;
+    const double parsed = std::strtod(numBuf, &end);
+    if (errno != 0 || end != numBuf + numLen) return false;
+    return proto_safe_double_to_u64(parsed, out);
+}
+
+bool matchLiteral(const char* text, size_t len, size_t& pos, const char* literal, size_t litLen) {
+    if (len - pos < litLen || std::memcmp(text + pos, literal, litLen) != 0) return false;
+    pos += litLen;
+    return true;
+}
+
+bool skipJsonValue(const char* text, size_t len, size_t& pos) {
+    constexpr size_t MAX_DEPTH = 32;
+    enum class State : uint8_t { VALUE, OBJ_KEY_OR_END, OBJ_KEY, OBJ_COLON, OBJ_AFTER_VAL, ARR_VAL_OR_END, ARR_AFTER_VAL };
+    char stack[MAX_DEPTH] = {};
+    size_t depth = 0;
+    State state = State::VALUE;
+
+    for (;;) {
+        skipJsonWs(text, len, pos);
+        if (pos >= len) return false;
+
+        if (state == State::OBJ_KEY_OR_END) {
+            if (text[pos] == '}') {
+                ++pos;
+                if (--depth == 0) return true;
+                state = (stack[depth - 1] == '{') ? State::OBJ_AFTER_VAL : State::ARR_AFTER_VAL;
+                continue;
+            }
+            state = State::OBJ_KEY;
+        }
+        if (state == State::OBJ_KEY) {
+            size_t ks = 0;
+            size_t ke = 0;
+            bool esc = false;
+            if (!parseJsonStringSpan(text, len, pos, ks, ke, esc)) return false;
+            state = State::OBJ_COLON;
+            continue;
+        }
+        if (state == State::OBJ_COLON) {
+            if (text[pos] != ':') return false;
+            ++pos;
+            state = State::VALUE;
+            continue;
+        }
+        if (state == State::OBJ_AFTER_VAL) {
+            if (text[pos] == ',') {
+                ++pos;
+                state = State::OBJ_KEY;
+                continue;
+            }
+            if (text[pos] == '}') {
+                ++pos;
+                if (--depth == 0) return true;
+                state = (stack[depth - 1] == '{') ? State::OBJ_AFTER_VAL : State::ARR_AFTER_VAL;
+                continue;
+            }
+            return false;
+        }
+        if (state == State::ARR_VAL_OR_END) {
+            if (text[pos] == ']') {
+                ++pos;
+                if (--depth == 0) return true;
+                state = (stack[depth - 1] == '{') ? State::OBJ_AFTER_VAL : State::ARR_AFTER_VAL;
+                continue;
+            }
+            state = State::VALUE;
+        }
+        if (state == State::ARR_AFTER_VAL) {
+            if (text[pos] == ',') {
+                ++pos;
+                state = State::VALUE;
+                continue;
+            }
+            if (text[pos] == ']') {
+                ++pos;
+                if (--depth == 0) return true;
+                state = (stack[depth - 1] == '{') ? State::OBJ_AFTER_VAL : State::ARR_AFTER_VAL;
+                continue;
+            }
+            return false;
+        }
+
+        const char ch = text[pos];
+        if (ch == '{') {
+            if (depth >= MAX_DEPTH) return false;
+            stack[depth++] = '{';
+            ++pos;
+            state = State::OBJ_KEY_OR_END;
+            continue;
+        }
+        if (ch == '[') {
+            if (depth >= MAX_DEPTH) return false;
+            stack[depth++] = '[';
+            ++pos;
+            state = State::ARR_VAL_OR_END;
+            continue;
+        }
+        if (ch == '"') {
+            size_t s = 0;
+            size_t e = 0;
+            bool esc = false;
+            if (!parseJsonStringSpan(text, len, pos, s, e, esc)) return false;
+        } else if (ch == 't') {
+            if (!matchLiteral(text, len, pos, "true", 4)) return false;
+        } else if (ch == 'f') {
+            if (!matchLiteral(text, len, pos, "false", 5)) return false;
+        } else if (ch == 'n') {
+            if (!matchLiteral(text, len, pos, "null", 4)) return false;
+        } else if (ch == '-' || isAsciiDigit(ch)) {
+            bool neg = false;
+            bool isInt = false;
+            if (!scanJsonNumberSpan(text, len, pos, neg, isInt)) return false;
+        } else {
+            return false;
+        }
+
+        if (depth == 0) return true;
+        state = (stack[depth - 1] == '{') ? State::OBJ_AFTER_VAL : State::ARR_AFTER_VAL;
+    }
+}
+
+}  // namespace
+
+ProtoLineReadStatus proto_read_bounded_jsonl_line(std::FILE* file, char* buf, size_t bufSize,
+                                                  size_t* outLen) {
+    if (outLen) *outLen = 0;
+    if (!file || !buf || bufSize < 2) {
+        if (buf && bufSize > 0) buf[0] = '\0';
+        return ProtoLineReadStatus::END_OF_FILE;
+    }
+
+    size_t len = 0;
+    bool sawNewline = false;
+    bool sawNul = false;
+    bool overflow = false;
+    int ch = 0;
+
+    while ((ch = std::fgetc(file)) != EOF) {
+        if (ch == '\n') {
+            sawNewline = true;
+            break;
+        }
+        if (ch == '\0') {
+            sawNul = true;
+            drainToLineEnd(file);
+            break;
+        }
+        if (len + 1 < bufSize) {
+            buf[len++] = static_cast<char>(ch);
+            continue;
+        }
+        if (ch == '\r') {
+            const int next = std::fgetc(file);
+            if (next == '\n') {
+                sawNewline = true;
+                break;
+            }
+            if (next == EOF) break;
+            if (next == '\0') {
+                sawNul = true;
+                drainToLineEnd(file);
+                break;
+            }
+            overflow = true;
+            drainToLineEnd(file);
+            break;
+        }
+        overflow = true;
+        drainToLineEnd(file);
+        break;
+    }
+
+    if (sawNul) {
+        buf[0] = '\0';
+        return ProtoLineReadStatus::CONTAINS_NUL;
+    }
+    if (overflow) {
+        buf[0] = '\0';
+        return ProtoLineReadStatus::OVERFLOW_LINE;
+    }
+    if (!sawNewline && len == 0) {
+        buf[0] = '\0';
+        return ProtoLineReadStatus::END_OF_FILE;
+    }
+    while (len > 0 && buf[len - 1] == '\r') --len;
+    buf[len] = '\0';
+    if (outLen) *outLen = len;
+    return ProtoLineReadStatus::OK;
+}
+
+bool proto_extract_json_u64_seq(const char* line, size_t len, uint64_t& out) {
+    if (!line || len == 0) return false;
+    size_t pos = 0;
+    skipJsonWs(line, len, pos);
+    if (pos >= len || line[pos] != '{') return false;
+    ++pos;
+    skipJsonWs(line, len, pos);
+    if (pos >= len || line[pos] == '}') return false;
+
+    bool foundSeq = false;
+    uint64_t seqValue = 0;
+    for (;;) {
+        skipJsonWs(line, len, pos);
+        size_t keyStart = 0;
+        size_t keyEnd = 0;
+        bool keyEsc = false;
+        if (!parseJsonStringSpan(line, len, pos, keyStart, keyEnd, keyEsc)) return false;
+        skipJsonWs(line, len, pos);
+        if (pos >= len || line[pos] != ':') return false;
+        ++pos;
+        skipJsonWs(line, len, pos);
+
+        const bool isSeqKey = !keyEsc && (keyEnd - keyStart == 3) &&
+                              std::memcmp(line + keyStart, "seq", 3) == 0;
+        if (isSeqKey) {
+            if (foundSeq || !parseNonNegJsonU64(line, len, pos, seqValue)) return false;
+            foundSeq = true;
+        } else {
+            if (!skipJsonValue(line, len, pos)) return false;
+        }
+
+        skipJsonWs(line, len, pos);
+        if (pos >= len) return false;
+        if (line[pos] == ',') {
+            ++pos;
+            continue;
+        }
+        if (line[pos] == '}') {
+            ++pos;
+            break;
+        }
+        return false;
+    }
+    skipJsonWs(line, len, pos);
+    if (pos != len || !foundSeq) return false;
+    out = seqValue;
     return true;
 }

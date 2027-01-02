@@ -239,19 +239,18 @@ esp_err_t DashboardServer::_handleGet(httpd_req_t* request) {
         std::string result = "{\"ok\":true,\"month\":\"" + month + "\",\"entries\":["; bool first = true; uint32_t skipped = 0;
         if (file) {
             char line[256];
-            while (std::fgets(line, sizeof(line), file)) {
-                const size_t rawLen = std::strlen(line);
-                if (rawLen == sizeof(line) - 1 && line[rawLen - 1] != '\n') {
-                    // Drain remainder of overlong corrupt line so it counts as a single skipped record.
-                    int ch = 0;
-                    while ((ch = std::fgetc(file)) != EOF && ch != '\n') {}
+            while (true) {
+                size_t lineLen = 0;
+                const ProtoLineReadStatus readStatus =
+                    proto_read_bounded_jsonl_line(file, line, sizeof(line), &lineLen);
+                if (readStatus == ProtoLineReadStatus::END_OF_FILE) break;
+                if (readStatus == ProtoLineReadStatus::OVERFLOW_LINE ||
+                    readStatus == ProtoLineReadStatus::CONTAINS_NUL) {
                     ++skipped;
                     continue;
                 }
-                std::string value(line, rawLen);
-                while (!value.empty() && (value.back() == '\n' || value.back() == '\r')) value.pop_back();
-                if (value.empty()) continue;
-                cJSON* entry = cJSON_ParseWithLength(value.c_str(), value.size());
+                if (lineLen == 0) continue;
+                cJSON* entry = cJSON_ParseWithLength(line, lineLen);
                 if (!entry || !cJSON_IsObject(entry)) {
                     if (entry) cJSON_Delete(entry);
                     ++skipped;

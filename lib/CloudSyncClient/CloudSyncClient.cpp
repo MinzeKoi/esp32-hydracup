@@ -481,8 +481,13 @@ bool CloudSyncClient::_syncOnce() {
     char line[512];
     uint8_t count = 0;
     uint64_t maxSentSequence = _ackedSequence;
-    while (file && count < MAX_BATCH_EVENTS && std::fgets(line, sizeof(line), file)) {
-        cJSON* event = cJSON_Parse(line);
+    while (file && count < MAX_BATCH_EVENTS) {
+        size_t lineLen = 0;
+        const ProtoLineReadStatus readStatus =
+            proto_read_bounded_jsonl_line(file, line, sizeof(line), &lineLen);
+        if (readStatus == ProtoLineReadStatus::END_OF_FILE) break;
+        if (readStatus != ProtoLineReadStatus::OK || lineLen == 0) continue;
+        cJSON* event = cJSON_ParseWithLength(line, lineLen);
         cJSON* seq = event ? cJSON_GetObjectItemCaseSensitive(event, "seq") : nullptr;
         uint64_t value = 0;
         if (event && cJSON_IsObject(event) && cJSON_IsNumber(seq) &&
@@ -807,6 +812,8 @@ bool CloudSyncClient::_applyResponse(const std::string& response, uint64_t maxSe
     cJSON* root = cJSON_Parse(response.c_str());
     if (!root) return false;
     bool ok = true;
+    uint64_t compactThroughSeq = 0;
+    bool shouldCompact = false;
     cJSON* acked = cJSON_GetObjectItemCaseSensitive(root, "ackedThroughSeq");
     if (!cJSON_IsNumber(acked) || !std::isfinite(acked->valuedouble) ||
         acked->valuedouble < static_cast<double>(_ackedSequence) ||
@@ -818,9 +825,8 @@ bool CloudSyncClient::_applyResponse(const std::string& response, uint64_t maxSe
             ok = _saveAckedSequence(acknowledged);
             if (ok) {
                 _ackedSequence = acknowledged;
-                if (!_rewriteOutbox(acknowledged)) {
-                    LOG_WARN(TAG, "outbox compaction deferred after durable ack");
-                }
+                compactThroughSeq = acknowledged;
+                shouldCompact = true;
             }
         }
     }
@@ -898,6 +904,9 @@ bool CloudSyncClient::_applyResponse(const std::string& response, uint64_t maxSe
         }
     }
     cJSON_Delete(root);
+    if (shouldCompact && !_rewriteOutbox(compactThroughSeq)) {
+        LOG_WARN(TAG, "outbox compaction deferred after durable ack");
+    }
     return true;
 }
 
@@ -918,18 +927,30 @@ bool CloudSyncClient::_rewriteOutbox(uint64_t ackedThroughSeq) {
     char line[512];
     uint32_t kept = 0;
     bool writeOk = true;
-    while (std::fgets(line, sizeof(line), input)) {
-        cJSON* event = cJSON_Parse(line);
-        cJSON* seq = (event && cJSON_IsObject(event))
-            ? cJSON_GetObjectItemCaseSensitive(event, "seq") : nullptr;
+    while (true) {
+        size_t lineLen = 0;
+        const ProtoLineReadStatus readStatus =
+            proto_read_bounded_jsonl_line(input, line, sizeof(line), &lineLen);
+        if (readStatus == ProtoLineReadStatus::END_OF_FILE) break;
+        if (readStatus != ProtoLineReadStatus::OK || lineLen == 0) continue;
         uint64_t seqValue = 0;
-        const bool validSeq = cJSON_IsNumber(seq) && proto_safe_double_to_u64(seq->valuedouble, seqValue);
-        const bool keep = event && cJSON_IsObject(event) && validSeq && seqValue > ackedThroughSeq;
+        bool keep = false;
+        cJSON* event = cJSON_ParseWithLength(line, lineLen);
+        if (event) {
+            cJSON* seq = cJSON_IsObject(event)
+                ? cJSON_GetObjectItemCaseSensitive(event, "seq") : nullptr;
+            const bool validSeq = cJSON_IsNumber(seq) &&
+                proto_safe_double_to_u64(seq->valuedouble, seqValue);
+            keep = validSeq && seqValue > ackedThroughSeq;
+            cJSON_Delete(event);
+        } else if (proto_extract_json_u64_seq(line, lineLen, seqValue)) {
+            // Preserve valid unacked events if cJSON_Parse fails under transient heap pressure.
+            keep = seqValue > ackedThroughSeq;
+        }
         if (keep) {
-            if (std::fputs(line, output) == EOF) writeOk = false;
+            if (std::fputs(line, output) == EOF || std::fputc('\n', output) == EOF) writeOk = false;
             ++kept;
         }
-        cJSON_Delete(event);
     }
     std::fclose(input);
     writeOk = writeOk && std::fflush(output) == 0 && fsync(fileno(output)) == 0;
@@ -1005,8 +1026,13 @@ void CloudSyncClient::_loadSequenceAndCount() {
     uint32_t count = overflowCount;
     uint64_t fileMax = overflowMax;
     char line[512];
-    while (file && std::fgets(line, sizeof(line), file)) {
-        cJSON* event = cJSON_Parse(line);
+    while (file) {
+        size_t lineLen = 0;
+        const ProtoLineReadStatus readStatus =
+            proto_read_bounded_jsonl_line(file, line, sizeof(line), &lineLen);
+        if (readStatus == ProtoLineReadStatus::END_OF_FILE) break;
+        if (readStatus != ProtoLineReadStatus::OK || lineLen == 0) continue;
+        cJSON* event = cJSON_ParseWithLength(line, lineLen);
         cJSON* seq = event ? cJSON_GetObjectItemCaseSensitive(event, "seq") : nullptr;
         uint64_t value = 0;
         if (event && cJSON_IsObject(event) && cJSON_IsNumber(seq) &&

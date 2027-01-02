@@ -603,6 +603,28 @@ void test_extreme_float_subtraction_overflow_does_not_emit_false_event() {
                           static_cast<int>(detector.getState()));
 }
 
+void test_extreme_float_refill_overflow_does_not_emit_false_event() {
+    DrinkDetectorCore detector;
+    RecordingSink sink;
+    DrinkDetectorConfig cfg;
+    detector.init(cfg, &sink);
+
+    // Establish huge negative finite reference weight so returning at +huge overflows refillDelta to +inf.
+    const float huge = std::numeric_limits<float>::max() * 0.75f;
+    detector.update(sample(huge, -huge, true), 100);
+    detector.update(sample(huge, -huge, true), 200);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(DrinkDetectorState::CUP_STABLE),
+                          static_cast<int>(detector.getState()));
+
+    detector.update(sample(0.0f, 0.0f, true), 300);
+    detector.update(sample(huge, huge, false), 400);
+    detector.update(sample(huge, huge, true), 500);
+    TEST_ASSERT_EQUAL_INT(0, sink.drinkEvents);
+    TEST_ASSERT_EQUAL_INT(0, sink.refillEvents);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(DrinkDetectorState::CUP_STABLE),
+                          static_cast<int>(detector.getState()));
+}
+
 void test_deterministic_full_day_replay_multi_segment_series() {
     struct Step {
         uint32_t nowMs;
@@ -746,6 +768,7 @@ int main(int, char**) {
     RUN_TEST(test_event_handler_sanitizes_corrupted_restore_and_merge_snapshots);
     RUN_TEST(test_extreme_sensor_jitter_recovery_still_detects_subsequent_drink);
     RUN_TEST(test_extreme_float_subtraction_overflow_does_not_emit_false_event);
+    RUN_TEST(test_extreme_float_refill_overflow_does_not_emit_false_event);
     RUN_TEST(test_deterministic_full_day_replay_multi_segment_series);
     return UNITY_END();
 }

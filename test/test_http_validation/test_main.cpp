@@ -63,6 +63,32 @@ void test_drink_delta_range_validation() {
     TEST_ASSERT_FALSE(http_is_valid_drink_delta_range(NAN, 100.0f));
 }
 
+
+void test_cloud_origin_port_and_length_boundaries() {
+    std::string out;
+    TEST_ASSERT_TRUE(http_normalize_cloud_origin("   ", out));
+    TEST_ASSERT_EQUAL_STRING("", out.c_str());
+
+    TEST_ASSERT_TRUE(http_normalize_cloud_origin("https://" "a.example.com:1", out));
+    TEST_ASSERT_EQUAL_STRING("https://" "a.example.com:1", out.c_str());
+
+    TEST_ASSERT_TRUE(http_normalize_cloud_origin("https://" "a-b.example.com:65535", out));
+    TEST_ASSERT_EQUAL_STRING("https://" "a-b.example.com:65535", out.c_str());
+
+    TEST_ASSERT_FALSE(http_normalize_cloud_origin("https://" "a.example.com:65536", out));
+    TEST_ASSERT_FALSE(http_normalize_cloud_origin("https://" "a.example.com:", out));
+    TEST_ASSERT_FALSE(http_normalize_cloud_origin("https://" "a.example.com:1:2", out));
+    TEST_ASSERT_FALSE(http_normalize_cloud_origin("https://" "bad-.example.com", out));
+    TEST_ASSERT_FALSE(http_normalize_cloud_origin("https://" + std::string(190, 'a') + ".com", out));
+}
+
+void test_drink_delta_range_handles_inf_and_negatives() {
+    TEST_ASSERT_FALSE(http_is_valid_drink_delta_range(INFINITY, 100.0f));
+    TEST_ASSERT_FALSE(http_is_valid_drink_delta_range(10.0f, INFINITY));
+    TEST_ASSERT_FALSE(http_is_valid_drink_delta_range(-INFINITY, 100.0f));
+    TEST_ASSERT_FALSE(http_is_valid_drink_delta_range(10.0f, NAN));
+}
+
 }  // namespace
 
 int main(int, char**) {
@@ -72,5 +98,7 @@ int main(int, char**) {
     RUN_TEST(test_cloud_origin_normalization_accepts_valid_https_origins);
     RUN_TEST(test_cloud_origin_normalization_rejects_invalid_inputs);
     RUN_TEST(test_drink_delta_range_validation);
+    RUN_TEST(test_cloud_origin_port_and_length_boundaries);
+    RUN_TEST(test_drink_delta_range_handles_inf_and_negatives);
     return UNITY_END();
 }

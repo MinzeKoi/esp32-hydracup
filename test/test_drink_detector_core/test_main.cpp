@@ -1,5 +1,7 @@
 #include <unity.h>
+#include <cmath>
 #include <cstring>
+#include <limits>
 
 #include "DrinkDetectorCore.h"
 
@@ -453,6 +455,130 @@ void test_immediate_instability_after_refill_preserves_reference_weight() {
     TEST_ASSERT_FLOAT_WITHIN(0.01f, 50.0f, sink.lastDrinkMl);
 }
 
+
+void test_nan_and_inf_weight_observations_do_not_poison_state() {
+    RecordingSink sink;
+    DrinkDetectorCore detector;
+    detector.init(DrinkDetectorConfig{}, &sink);
+    uint32_t nowMs = 0;
+    initializeAtStableCup(detector, nowMs, 300.0f);
+
+    const float nanVal = std::numeric_limits<float>::quiet_NaN();
+    const float infVal = std::numeric_limits<float>::infinity();
+
+    detector.update(sample(nanVal, nanVal, true), nowMs++);
+    detector.update(sample(infVal, infVal, true), nowMs++);
+    detector.update(sample(-infVal, -infVal, false), nowMs++);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(DrinkDetectorState::CUP_STABLE),
+                          static_cast<int>(detector.getState()));
+
+    // Subsequent real lift + drink still uses the unpoisoned 300g reference.
+    detector.update(sample(0.0f, 0.0f, false), nowMs++);
+    detector.update(sample(240.0f, 240.0f, true), nowMs++);
+    detector.update(sample(240.0f, 240.0f, true), nowMs++);
+    TEST_ASSERT_EQUAL_INT(1, sink.drinkEvents);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 60.0f, sink.lastDrinkMl);
+}
+
+void test_nan_stable_weight_during_settlement_preserves_reference() {
+    RecordingSink sink;
+    DrinkDetectorCore detector;
+    detector.init(DrinkDetectorConfig{}, &sink);
+    uint32_t nowMs = 0;
+    initializeAtStableCup(detector, nowMs, 300.0f);
+
+    detector.update(sample(0.0f, 0.0f, false), nowMs++);
+    detector.update(sample(250.0f, std::numeric_limits<float>::quiet_NaN(), true), nowMs++);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(DrinkDetectorState::NO_CUP),
+                          static_cast<int>(detector.getState()));
+
+    detector.update(sample(250.0f, 250.0f, false), nowMs++);
+    detector.update(sample(250.0f, std::numeric_limits<float>::infinity(), true), nowMs++);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(DrinkDetectorState::CUP_UNSTABLE),
+                          static_cast<int>(detector.getState()));
+
+    detector.update(sample(250.0f, 250.0f, true), nowMs++);
+    TEST_ASSERT_EQUAL_INT(1, sink.drinkEvents);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 50.0f, sink.lastDrinkMl);
+}
+
+void test_invalid_config_is_sanitized_on_init() {
+    RecordingSink sink;
+    DrinkDetectorCore detector;
+    DrinkDetectorConfig bad;
+    bad.cupPresentThresholdGram = std::numeric_limits<float>::quiet_NaN();
+    bad.minDrinkDeltaMl = 120.0f;
+    bad.maxDrinkDeltaMl = 50.0f;
+    detector.init(bad, &sink);
+    uint32_t nowMs = 0;
+    initializeAtStableCup(detector, nowMs, 350.0f);
+
+    detector.update(sample(0.0f, 0.0f, false), nowMs++);
+    detector.update(sample(200.0f, 200.0f, true), nowMs++);
+    detector.update(sample(200.0f, 200.0f, true), nowMs++);
+    TEST_ASSERT_EQUAL_INT(1, sink.drinkEvents);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 150.0f, sink.lastDrinkMl);
+}
+
+void test_event_handler_ignores_non_finite_and_non_positive_drink() {
+    RecordingPersistence persistence;
+    RecordingEffects effects;
+    DrinkDetectorEventHandler handler;
+    handler.init(&persistence, &effects);
+
+    handler.onDrinkConfirmed(std::numeric_limits<float>::quiet_NaN(), "2026-07-13", "2026-07-13T10:00:00");
+    handler.onDrinkConfirmed(std::numeric_limits<float>::infinity(), "2026-07-13", "2026-07-13T10:00:01");
+    handler.onDrinkConfirmed(0.0f, "2026-07-13", "2026-07-13T10:00:02");
+    handler.onDrinkConfirmed(-25.0f, "2026-07-13", "2026-07-13T10:00:03");
+
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.0f, handler.getTodayTotalMl());
+    TEST_ASSERT_EQUAL_UINT32(0, handler.getDrinkCountToday());
+    TEST_ASSERT_EQUAL_INT(0, effects.drinkLogs);
+    TEST_ASSERT_EQUAL_INT(0, persistence.saveCalls);
+}
+
+void test_event_handler_sanitizes_corrupted_restore_and_merge_snapshots() {
+    RecordingPersistence persistence;
+    RecordingEffects effects;
+    DrinkDetectorEventHandler handler;
+    handler.init(&persistence, &effects);
+
+    DrinkCounterSnapshot corrupted;
+    std::strcpy(corrupted.period, "2026-07-13");
+    corrupted.totalMl = std::numeric_limits<float>::quiet_NaN();
+    corrupted.lastDrinkMl = -10.0f;
+    corrupted.drinkCount = 2;
+    handler.applyRestore(DrinkCounterLoadStatus::CURRENT_PERIOD, corrupted, "2026-07-13");
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.0f, handler.getTodayTotalMl());
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.0f, handler.getLastDrinkMl());
+
+    DrinkCounterSnapshot badMerge;
+    badMerge.totalMl = std::numeric_limits<float>::infinity();
+    badMerge.lastDrinkMl = std::numeric_limits<float>::quiet_NaN();
+    badMerge.drinkCount = 0;
+    handler.mergeSnapshot(badMerge, "2026-07-13");
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.0f, handler.getTodayTotalMl());
+    TEST_ASSERT_EQUAL_INT(0, persistence.saveCalls);
+}
+
+void test_extreme_sensor_jitter_recovery_still_detects_subsequent_drink() {
+    RecordingSink sink;
+    DrinkDetectorCore detector;
+    detector.init(DrinkDetectorConfig{}, &sink);
+    uint32_t nowMs = 0;
+    initializeAtStableCup(detector, nowMs, 300.0f);
+
+    // Rapid jitter above/below threshold without settling.
+    for (int i = 0; i < 10; ++i) {
+        detector.update(sample(20.0f, 0.0f, false), nowMs++);
+        detector.update(sample(280.0f, 280.0f, false), nowMs++);
+    }
+    // Finally settles after lift at 240g -> 60ml drink from original 300g baseline.
+    detector.update(sample(240.0f, 240.0f, true), nowMs++);
+    TEST_ASSERT_EQUAL_INT(1, sink.drinkEvents);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 60.0f, sink.lastDrinkMl);
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_initial_cup_path_reaches_stable);
@@ -473,5 +599,11 @@ int main(int, char**) {
     RUN_TEST(test_refill_above_drink_maximum_keeps_existing_refill_rule);
     RUN_TEST(test_immediate_lift_after_drink_confirmed_tracks_next_drink);
     RUN_TEST(test_immediate_instability_after_refill_preserves_reference_weight);
+    RUN_TEST(test_nan_and_inf_weight_observations_do_not_poison_state);
+    RUN_TEST(test_nan_stable_weight_during_settlement_preserves_reference);
+    RUN_TEST(test_invalid_config_is_sanitized_on_init);
+    RUN_TEST(test_event_handler_ignores_non_finite_and_non_positive_drink);
+    RUN_TEST(test_event_handler_sanitizes_corrupted_restore_and_merge_snapshots);
+    RUN_TEST(test_extreme_sensor_jitter_recovery_still_detects_subsequent_drink);
     return UNITY_END();
 }

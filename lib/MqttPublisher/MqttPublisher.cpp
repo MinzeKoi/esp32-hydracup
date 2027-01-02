@@ -1,6 +1,7 @@
 #include "MqttPublisher.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -41,8 +42,8 @@ void MqttPublisher::init(AppState& state, const AppConfig& cfg) {
 
 void MqttPublisher::publishStatus(float currentMl, const char* event) {
     if (!_enabled || !_publishQueue) return;
-    cJSON* doc = cJSON_CreateObject(); const uint32_t goal = _dailyGoalMl.load(); const float bounded = std::clamp(currentMl, 0.0f, 9999.0f);
-    cJSON_AddNumberToObject(doc, "current_ml", static_cast<int>(bounded)); cJSON_AddNumberToObject(doc, "goal_ml", static_cast<int>(std::min<uint32_t>(goal, 9999))); if (goal) cJSON_AddNumberToObject(doc, "pct", currentMl / static_cast<float>(goal)); cJSON_AddStringToObject(doc, "event", event ? event : "status"); if (_time && _time->isSynced()) cJSON_AddStringToObject(doc, "device_time", _time->getISOTimestamp().c_str());
+    cJSON* doc = cJSON_CreateObject(); const uint32_t goal = _dailyGoalMl.load(); const float safeMl = std::isfinite(currentMl) ? currentMl : 0.0f; const float bounded = std::clamp(safeMl, 0.0f, 9999.0f);
+    cJSON_AddNumberToObject(doc, "current_ml", static_cast<int>(bounded)); cJSON_AddNumberToObject(doc, "goal_ml", static_cast<int>(std::min<uint32_t>(goal, 9999))); if (goal) cJSON_AddNumberToObject(doc, "pct", safeMl / static_cast<float>(goal)); cJSON_AddStringToObject(doc, "event", event ? event : "status"); if (_time && _time->isSynced()) cJSON_AddStringToObject(doc, "device_time", _time->getISOTimestamp().c_str());
     char* json = cJSON_PrintUnformatted(doc); cJSON_Delete(doc); if (!json) return; PublishMsg message = {}; std::strncpy(message.payload, json, sizeof(message.payload) - 1); std::free(json); message.retained = true; if (xQueueSend(_publishQueue, &message, 0) != pdTRUE) LOG_WARN(TAG, "publish queue full");
 }
 

@@ -1,6 +1,7 @@
 #include "DashboardServer.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
@@ -382,7 +383,7 @@ esp_err_t DashboardServer::_handlePost(httpd_req_t* request) {
         if (!_requireApiAuth(request, true)) return ESP_OK;
         doc = parseBody(request, body); if (!doc || !number(doc, "known_weight_g")) { if (doc) cJSON_Delete(doc); _sendJson(request, "{\"ok\":false,\"error\":\"known_weight_g required\"}", 400); return ESP_OK; }
         const float known = static_cast<float>(cJSON_GetObjectItem(doc, "known_weight_g")->valuedouble); cJSON_Delete(doc); ControlResult result;
-        if (known <= 0 || !_runCommand(ControlCommandType::CALIBRATE, 0, known, false, &result, pdMS_TO_TICKS(750))) { _sendJson(request, "{\"ok\":false,\"error\":\"calibration_failed\"}", 500); return ESP_OK; }
+        if (!std::isfinite(known) || known <= 0.0f || !_runCommand(ControlCommandType::CALIBRATE, 0, known, false, &result, pdMS_TO_TICKS(750))) { _sendJson(request, "{\"ok\":false,\"error\":\"calibration_failed\"}", 500); return ESP_OK; }
         _cfg->calibrationFactor = result.calibrationFactor; _cfg->tareOffset = result.tareOffset; if (!_cfgMgr->saveCalibration(result.calibrationFactor, result.tareOffset)) { _sendJson(request, "{\"ok\":false,\"error\":\"calibration_applied_but_persist_failed\"}", 500); return ESP_OK; }
         cJSON* response = cJSON_CreateObject(); cJSON_AddBoolToObject(response, "ok", true); cJSON_AddNumberToObject(response, "calibration_factor", result.calibrationFactor); cJSON_AddNumberToObject(response, "current_weight_g", result.weightGrams); _sendJson(request, jsonString(response)); cJSON_Delete(response); return ESP_OK;
     }

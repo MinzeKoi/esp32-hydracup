@@ -1,5 +1,20 @@
 #include "DrinkDetectorCore.h"
+#include <cmath>
 #include <cstring>
+#include <limits>
+
+namespace {
+
+float sanitizeNonNegative(float value) {
+    return (std::isfinite(value) && value >= 0.0f) ? value : 0.0f;
+}
+
+uint32_t saturatingAdd(uint32_t current, uint32_t delta) {
+    const uint32_t maxVal = std::numeric_limits<uint32_t>::max();
+    return delta > maxVal - current ? maxVal : current + delta;
+}
+
+}  // namespace
 
 void DrinkDetectorEventHandler::init(DrinkCounterPersistence* persistence,
                                      DrinkDetectorEffects* effects) {
@@ -30,8 +45,8 @@ DrinkCounterLoadStatus DrinkDetectorEventHandler::applyRestore(
     _restoredPeriod[sizeof(_restoredPeriod) - 1] = '\0';
     if (status == DrinkCounterLoadStatus::CURRENT_PERIOD ||
         status == DrinkCounterLoadStatus::PREVIOUS_PERIOD) {
-        _todayTotalMl = snapshot.totalMl;
-        _lastDrinkMl = snapshot.lastDrinkMl;
+        _todayTotalMl = sanitizeNonNegative(snapshot.totalMl);
+        _lastDrinkMl = sanitizeNonNegative(snapshot.lastDrinkMl);
         _drinkCount = snapshot.drinkCount;
     } else {
         _todayTotalMl = 0.0f;
@@ -49,9 +64,10 @@ void DrinkDetectorEventHandler::save(const char* currentPeriod) {
 void DrinkDetectorEventHandler::onDrinkConfirmed(float amountMl,
                                                  const char* period,
                                                  const char* timestamp) {
+    if (!std::isfinite(amountMl) || amountMl <= 0.0f) return;
     _todayTotalMl += amountMl;
     _lastDrinkMl = amountMl;
-    _drinkCount++;
+    _drinkCount = saturatingAdd(_drinkCount, 1);
     if (_effects) {
         _effects->resetReminder();
         _effects->playDrinkBeep();
@@ -88,10 +104,12 @@ DrinkCounterSnapshot DrinkDetectorEventHandler::snapshot(const char* period) con
 
 void DrinkDetectorEventHandler::mergeSnapshot(const DrinkCounterSnapshot& incoming,
                                               const char* period) {
-    if (incoming.drinkCount == 0 && incoming.totalMl == 0.0f) return;
-    _todayTotalMl += incoming.totalMl;
-    _drinkCount += incoming.drinkCount;
-    if (incoming.lastDrinkMl > 0.0f) _lastDrinkMl = incoming.lastDrinkMl;
+    const float incomingTotal = sanitizeNonNegative(incoming.totalMl);
+    const float incomingLast = sanitizeNonNegative(incoming.lastDrinkMl);
+    if (incoming.drinkCount == 0 && incomingTotal == 0.0f) return;
+    _todayTotalMl += incomingTotal;
+    _drinkCount = saturatingAdd(_drinkCount, incoming.drinkCount);
+    if (incomingLast > 0.0f) _lastDrinkMl = incomingLast;
     _save(period);
 }
 
@@ -107,6 +125,18 @@ void DrinkDetectorEventHandler::_save(const char* period) {
 void DrinkDetectorCore::init(const DrinkDetectorConfig& config,
                              DrinkDetectorEventSink* sink) {
     _config = config;
+    const DrinkDetectorConfig defaults;
+    if (!std::isfinite(_config.cupPresentThresholdGram) || _config.cupPresentThresholdGram < 0.0f) {
+        _config.cupPresentThresholdGram = defaults.cupPresentThresholdGram;
+    }
+    if (!std::isfinite(_config.minDrinkDeltaMl) || _config.minDrinkDeltaMl <= 0.0f) {
+        _config.minDrinkDeltaMl = defaults.minDrinkDeltaMl;
+    }
+    if (!std::isfinite(_config.maxDrinkDeltaMl) || _config.maxDrinkDeltaMl < _config.minDrinkDeltaMl) {
+        _config.maxDrinkDeltaMl = _config.minDrinkDeltaMl > defaults.maxDrinkDeltaMl
+            ? _config.minDrinkDeltaMl
+            : defaults.maxDrinkDeltaMl;
+    }
     _sink = sink;
     _state = DrinkDetectorState::NO_CUP;
     _prevStableWeight = 0.0f;
@@ -117,6 +147,8 @@ void DrinkDetectorCore::init(const DrinkDetectorConfig& config,
 void DrinkDetectorCore::update(const DrinkDetectorObservation& observation,
                                uint32_t nowMs) {
     const float weight = observation.weightGrams;
+    if (!std::isfinite(weight)) return;
+    if (observation.scaleStable && !std::isfinite(observation.stableWeightGrams)) return;
     const float threshold = _config.cupPresentThresholdGram;
 
     switch (_state) {

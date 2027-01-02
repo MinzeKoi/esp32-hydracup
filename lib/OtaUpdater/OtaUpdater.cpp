@@ -1,4 +1,5 @@
 #include "OtaUpdater.h"
+#include "ProtocolCore.h"
 
 #include <algorithm>
 #include <cstdarg>
@@ -65,45 +66,16 @@ esp_err_t captureManifest(esp_http_client_event_t* event) {
     return ESP_OK;
 }
 
-// Accepts exactly "X.Y.Z" with at most one leading 'v'. Trailing content is rejected rather
-// than ignored: "1.2.3.4" or a manifest truncated mid-number must not read as a valid version.
 bool parseVersion(const char* text, uint32_t parts[3]) {
-    if (!text) return false;
-    while (*text == ' ') ++text;
-    if (*text == 'v' || *text == 'V') ++text;
-    for (int index = 0; index < 3; ++index) {
-        if (*text < '0' || *text > '9') return false;
-        uint32_t value = 0;
-        while (*text >= '0' && *text <= '9') {
-            value = value * 10 + static_cast<uint32_t>(*text - '0');
-            if (value > 65535) return false;
-            ++text;
-        }
-        parts[index] = value;
-        if (index < 2) {
-            if (*text != '.') return false;
-            ++text;
-        }
-    }
-    return *text == '\0';
+    return proto_parse_semver(text, parts);
 }
 
 bool sameVersion(const char* left, const char* right) {
-    uint32_t a[3] = {};
-    uint32_t b[3] = {};
-    if (!parseVersion(left, a) || !parseVersion(right, b)) return false;
-    return a[0] == b[0] && a[1] == b[1] && a[2] == b[2];
+    return proto_same_semver(left, right);
 }
 
-// Strictly greater, so a release that is older than the running build never triggers an update.
 bool isNewer(const char* candidate, const char* running) {
-    uint32_t left[3] = {};
-    uint32_t right[3] = {};
-    if (!parseVersion(candidate, left) || !parseVersion(running, right)) return false;
-    for (int index = 0; index < 3; ++index) {
-        if (left[index] != right[index]) return left[index] > right[index];
-    }
-    return false;
+    return proto_is_newer_semver(candidate, running);
 }
 
 void trimVersionText(char* text) {
@@ -130,36 +102,8 @@ bool remountWebfs() {
     return esp_vfs_littlefs_register(&conf) == ESP_OK;
 }
 
-bool isHex64(const char* text) {
-    for (int i = 0; i < 64; ++i) {
-        const char c = text[i];
-        const bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
-        if (!hex) return false;
-    }
-    return text[64] == '\0';
-}
-
-// Pulls one entry out of a `sha256sum` listing: "<64 hex><spaces><name>" per line.
-bool extractSha(const char* text, const char* asset, char* out) {
-    const size_t assetLength = std::strlen(asset);
-    for (const char* line = text; line && *line;) {
-        const char* newline = std::strchr(line, '\n');
-        size_t length = newline ? static_cast<size_t>(newline - line) : std::strlen(line);
-        while (length > 0 && (line[length - 1] == '\r' || line[length - 1] == ' ')) --length;
-        if (length > 64) {
-            const char* name = line + 64;
-            while (*name == ' ' || *name == '*') ++name;
-            if (std::strncmp(name, "./", 2) == 0) name += 2;
-            const size_t nameLength = (line + length) - name;
-            if (nameLength == assetLength && std::strncmp(name, asset, assetLength) == 0) {
-                std::memcpy(out, line, 64);
-                out[64] = '\0';
-                return isHex64(out);
-            }
-        }
-        line = newline ? newline + 1 : nullptr;
-    }
-    return false;
+bool extractSha(const char* text, const char* asset, char out[65]) {
+    return proto_extract_sha256(text, asset, out);
 }
 
 void shaToHex(const uint8_t digest[32], char* out) {

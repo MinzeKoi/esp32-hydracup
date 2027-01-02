@@ -189,6 +189,189 @@ void test_safe_double_to_u32_guards_negative_nan_inf_and_overflow() {
     TEST_ASSERT_FALSE(proto_safe_double_to_u32(-std::numeric_limits<double>::infinity(), out));
 }
 
+
+void test_extract_sha256_preserves_output_on_partial_failure() {
+    char sha[65] = {};
+    std::memset(sha, 'a', 64);
+    sha[64] = '\0';
+    // First 32 chars valid hex, 33rd char invalid 'g' -> must fail and leave `sha` untouched.
+    const char* badDigest =
+        "0123456789abcdef0123456789abcdefg123456789abcdef0123456789abcdef  firmware.bin\n";
+    TEST_ASSERT_FALSE(proto_extract_sha256(badDigest, "firmware.bin", sha));
+    TEST_ASSERT_EQUAL_STRING(
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", sha);
+}
+
+void test_rollover_leap_year_month_end_and_corrupted_active_date() {
+    // Leap year Feb 28 -> Feb 29 -> Mar 1.
+    TEST_ASSERT_EQUAL_INT(
+        static_cast<int>(DailyRolloverAction::SETTLE_AND_ADVANCE),
+        static_cast<int>(proto_evaluate_daily_rollover("2024-02-28", "2024-02-29", "2024-02-28")));
+    TEST_ASSERT_EQUAL_INT(
+        static_cast<int>(DailyRolloverAction::SETTLE_AND_ADVANCE),
+        static_cast<int>(proto_evaluate_daily_rollover("2024-02-29", "2024-03-01", "2024-02-29")));
+
+    // Non-leap year Feb 28 -> Mar 1, and invalid Feb 29 rejected.
+    TEST_ASSERT_EQUAL_INT(
+        static_cast<int>(DailyRolloverAction::NONE),
+        static_cast<int>(proto_evaluate_daily_rollover("2025-02-28", "2025-02-29", "")));
+    TEST_ASSERT_EQUAL_INT(
+        static_cast<int>(DailyRolloverAction::SETTLE_AND_ADVANCE),
+        static_cast<int>(proto_evaluate_daily_rollover("2025-02-28", "2025-03-01", "2025-02-28")));
+
+    // Year rollover Dec 31 -> Jan 1.
+    TEST_ASSERT_EQUAL_INT(
+        static_cast<int>(DailyRolloverAction::SETTLE_AND_ADVANCE),
+        static_cast<int>(proto_evaluate_daily_rollover("2026-12-31", "2027-01-01", "2026-12-31")));
+
+    // Corrupted activeDate re-anchors cleanly instead of false rollover/rollback.
+    TEST_ASSERT_EQUAL_INT(
+        static_cast<int>(DailyRolloverAction::INIT_ACTIVE_DATE),
+        static_cast<int>(proto_evaluate_daily_rollover("9999-99-99", "2027-01-02", "")));
+    TEST_ASSERT_EQUAL_INT(
+        static_cast<int>(DailyRolloverAction::INIT_ACTIVE_DATE),
+        static_cast<int>(proto_evaluate_daily_rollover("corrupt", "2027-01-02", "")));
+}
+
+void test_safe_double_to_u64_guards_boundaries_and_non_finite() {
+    uint64_t out = 77;
+    TEST_ASSERT_TRUE(proto_safe_double_to_u64(0.0, out));
+    TEST_ASSERT_EQUAL_UINT32(0u, static_cast<uint32_t>(out));
+
+    TEST_ASSERT_TRUE(proto_safe_double_to_u64(9007199254740992.0, out));
+    TEST_ASSERT_TRUE(out == 9007199254740992ULL);
+
+    // 2^64 must be rejected (out of uint64_t range).
+    TEST_ASSERT_FALSE(proto_safe_double_to_u64(18446744073709551616.0, out));
+    TEST_ASSERT_FALSE(proto_safe_double_to_u64(-0.1, out));
+    TEST_ASSERT_FALSE(proto_safe_double_to_u64(-1.0, out));
+    TEST_ASSERT_FALSE(proto_safe_double_to_u64(std::numeric_limits<double>::quiet_NaN(), out));
+    TEST_ASSERT_FALSE(proto_safe_double_to_u64(std::numeric_limits<double>::infinity(), out));
+    TEST_ASSERT_FALSE(proto_safe_double_to_u64(-std::numeric_limits<double>::infinity(), out));
+}
+
+void test_json_string_escaping_and_truncation_safety() {
+    char buf[64] = {};
+    size_t written = 0;
+
+    TEST_ASSERT_TRUE(proto_escape_json_string("plain_text-123", buf, sizeof(buf), &written));
+    TEST_ASSERT_EQUAL_STRING("plain_text-123", buf);
+    TEST_ASSERT_EQUAL_UINT32(14u, static_cast<uint32_t>(written));
+
+    TEST_ASSERT_TRUE(proto_escape_json_string("a\"b\\c\nd\te\rf\x01", buf, sizeof(buf), &written));
+    TEST_ASSERT_EQUAL_STRING("a\\\"b\\\\c\\nd\\te\\rf\\u0001", buf);
+
+    // Null input produces empty string.
+    TEST_ASSERT_TRUE(proto_escape_json_string(nullptr, buf, sizeof(buf), &written));
+    TEST_ASSERT_EQUAL_STRING("", buf);
+    TEST_ASSERT_EQUAL_UINT32(0u, static_cast<uint32_t>(written));
+
+    // Tight buffer truncation must fail and leave NUL-terminated empty string.
+    char tiny[5] = {'x', 'x', 'x', 'x', 'x'};
+    TEST_ASSERT_FALSE(proto_escape_json_string("12345", tiny, sizeof(tiny), &written));
+    TEST_ASSERT_EQUAL_STRING("", tiny);
+    TEST_ASSERT_EQUAL_UINT32(0u, static_cast<uint32_t>(written));
+
+    TEST_ASSERT_FALSE(proto_escape_json_string("abc", nullptr, 10));
+    TEST_ASSERT_FALSE(proto_escape_json_string("abc", tiny, 0));
+}
+
+void test_format_drink_log_line_sanitizes_floats_escapes_ts_and_guards_buffer() {
+    char line[192] = {};
+    TEST_ASSERT_TRUE(proto_format_drink_log_line("2027-01-02T09:15:00+08:00", 125.4f, 625.2f,
+                                                 line, sizeof(line)));
+    TEST_ASSERT_EQUAL_STRING("{\"ts\":\"2027-01-02T09:15:00+08:00\",\"ml\":125,\"total\":625}\n",
+                             line);
+
+    // Non-finite and negative values must be clamped to 0, and quotes/newlines escaped.
+    TEST_ASSERT_TRUE(proto_format_drink_log_line("bad\"ts\ninject",
+                                                 std::numeric_limits<float>::quiet_NaN(),
+                                                 -std::numeric_limits<float>::infinity(),
+                                                 line, sizeof(line)));
+    TEST_ASSERT_EQUAL_STRING("{\"ts\":\"bad\\\"ts\\ninject\",\"ml\":0,\"total\":0}\n",
+                             line);
+
+    // Too-small buffer must fail cleanly.
+    char small[16] = {};
+    TEST_ASSERT_FALSE(proto_format_drink_log_line("2027-01-02T09:15:00+08:00", 50.0f, 50.0f,
+                                                  small, sizeof(small)));
+    TEST_ASSERT_EQUAL_STRING("", small);
+}
+
+void test_format_widget_json_sanitizes_and_escapes_payload() {
+    ProtoWidgetPayload payload;
+    payload.todayTotalMl = 850.5f;
+    payload.dailyGoalMl = 2000;
+    payload.drinkCountToday = 4;
+    payload.lastDrinkMl = 180.0f;
+    payload.lastDrinkAt = "2027-01-02T10:00:00+08:00";
+    payload.reminderState = "counting";
+    payload.nextReminderSec = 1234;
+    payload.cupStateName = "stable";
+
+    char out[512] = {};
+    TEST_ASSERT_TRUE(proto_format_widget_json(payload, out, sizeof(out)));
+    const char* expectedWidget =
+        "{\"ok\":true,\"today_total_ml\":850.5,\"daily_goal_ml\":2000,"
+        "\"drink_count_today\":4,\"last_drink_ml\":180,"
+        "\"last_drink_at\":\"2027-01-02T10:00:00+08:00\","
+        "\"reminder_state\":\"counting\",\"next_reminder_sec\":1234,"
+        "\"cup_state_name\":\"stable\"}";
+    TEST_ASSERT_TRUE(std::strcmp(expectedWidget, out) == 0);
+
+    // Poisoned floats and JSON injection attempts in strings must be sanitized/escaped.
+    ProtoWidgetPayload poisoned;
+    poisoned.todayTotalMl = std::numeric_limits<float>::quiet_NaN();
+    poisoned.lastDrinkMl = std::numeric_limits<float>::infinity();
+    poisoned.lastDrinkAt = "x\",\"injected\":true,\"y\":\"";
+    poisoned.reminderState = "alert\nline";
+    poisoned.cupStateName = nullptr;
+    TEST_ASSERT_TRUE(proto_format_widget_json(poisoned, out, sizeof(out)));
+    TEST_ASSERT_TRUE(std::strstr(out, "\"today_total_ml\":0,") != nullptr);
+    TEST_ASSERT_TRUE(std::strstr(out, "\"last_drink_ml\":0,") != nullptr);
+    TEST_ASSERT_TRUE(std::strstr(out, "x\\\",\\\"injected\\\":true") != nullptr);
+    TEST_ASSERT_TRUE(std::strstr(out, "\"cup_state_name\":\"unknown\"") != nullptr);
+
+    // Undersized output buffer fails cleanly.
+    char tiny[32] = {};
+    TEST_ASSERT_FALSE(proto_format_widget_json(payload, tiny, sizeof(tiny)));
+    TEST_ASSERT_EQUAL_STRING("", tiny);
+}
+
+void test_tz_formatters_clamp_and_prevent_signed_overflow() {
+    char tz[32] = {};
+    char iso[16] = {};
+
+    TEST_ASSERT_TRUE(proto_format_posix_tz(8 * 3600, 0, tz, sizeof(tz)));
+    TEST_ASSERT_EQUAL_STRING("UTC-08:00", tz);
+    TEST_ASSERT_TRUE(proto_format_iso_tz_offset(8 * 3600, 0, iso, sizeof(iso)));
+    TEST_ASSERT_EQUAL_STRING("+08:00", iso);
+
+    TEST_ASSERT_TRUE(proto_format_posix_tz(-5 * 3600, 3600, tz, sizeof(tz)));
+    TEST_ASSERT_EQUAL_STRING("UTC+04:00", tz);
+    TEST_ASSERT_TRUE(proto_format_iso_tz_offset(-5 * 3600, 3600, iso, sizeof(iso)));
+    TEST_ASSERT_EQUAL_STRING("-04:00", iso);
+
+    // Half-hour offset (UTC+05:30).
+    TEST_ASSERT_TRUE(proto_format_posix_tz(5 * 3600 + 1800, 0, tz, sizeof(tz)));
+    TEST_ASSERT_EQUAL_STRING("UTC-05:30", tz);
+    TEST_ASSERT_TRUE(proto_format_iso_tz_offset(5 * 3600 + 1800, 0, iso, sizeof(iso)));
+    TEST_ASSERT_EQUAL_STRING("+05:30", iso);
+
+    // Extreme signed int inputs must not trigger UB and must clamp to [-12:00, +14:00].
+    TEST_ASSERT_TRUE(proto_format_posix_tz(std::numeric_limits<int>::max(),
+                                           std::numeric_limits<int>::max(), tz, sizeof(tz)));
+    TEST_ASSERT_EQUAL_STRING("UTC-14:00", tz);
+    TEST_ASSERT_TRUE(proto_format_iso_tz_offset(std::numeric_limits<int>::min(),
+                                                std::numeric_limits<int>::min(), iso, sizeof(iso)));
+    TEST_ASSERT_EQUAL_STRING("-12:00", iso);
+
+    // Buffer too small.
+    char tiny[4] = {};
+    TEST_ASSERT_FALSE(proto_format_posix_tz(0, 0, tiny, sizeof(tiny)));
+    TEST_ASSERT_FALSE(proto_format_iso_tz_offset(0, 0, tiny, sizeof(tiny)));
+}
+
 }  // namespace
 
 int main(int, char**) {
@@ -201,5 +384,12 @@ int main(int, char**) {
     RUN_TEST(test_history_timestamp_validation_and_offset_bounds);
     RUN_TEST(test_daily_rollover_handles_forward_duplicate_and_clock_rollback);
     RUN_TEST(test_safe_double_to_u32_guards_negative_nan_inf_and_overflow);
+    RUN_TEST(test_extract_sha256_preserves_output_on_partial_failure);
+    RUN_TEST(test_rollover_leap_year_month_end_and_corrupted_active_date);
+    RUN_TEST(test_safe_double_to_u64_guards_boundaries_and_non_finite);
+    RUN_TEST(test_json_string_escaping_and_truncation_safety);
+    RUN_TEST(test_format_drink_log_line_sanitizes_floats_escapes_ts_and_guards_buffer);
+    RUN_TEST(test_format_widget_json_sanitizes_and_escapes_payload);
+    RUN_TEST(test_tz_formatters_clamp_and_prevent_signed_overflow);
     return UNITY_END();
 }

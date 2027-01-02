@@ -187,6 +187,67 @@ void test_remaining_ms_handles_uint32_wraparound_without_underflow() {
     TEST_ASSERT_EQUAL_UINT32(0, core.remainingMs(0x00000388u));
 }
 
+
+void test_deterministic_reminder_lifecycle_replay() {
+    auto runScenario = [](uint32_t& outRem) {
+        ReminderCore core;
+        core.init(60000, true, 1000);
+        // 1. Wait for stable cup.
+        core.update(2000, false);
+        TEST_ASSERT_EQUAL_INT(static_cast<int>(ReminderState::WAITING_FOR_CUP),
+                              static_cast<int>(core.state()));
+        // 2. Cup arrives and stabilizes -> starts 60s countdown.
+        core.update(5000, true);
+        TEST_ASSERT_EQUAL_INT(static_cast<int>(ReminderState::COUNTING),
+                              static_cast<int>(core.state()));
+        TEST_ASSERT_EQUAL_UINT32(60000u, core.remainingMs(5000));
+        // 3. 25s elapse -> 35s left -> cup lifted (paused).
+        core.update(30000, false);
+        TEST_ASSERT_EQUAL_INT(static_cast<int>(ReminderState::PAUSED_CUP_AWAY),
+                              static_cast<int>(core.state()));
+        TEST_ASSERT_EQUAL_UINT32(35000u, core.remainingMs(45000));
+        // 4. Cup returns at 50s -> resumes 35s -> expires at 85s -> ALERTED.
+        core.update(50000, true);
+        core.update(85000, true);
+        TEST_ASSERT_EQUAL_INT(static_cast<int>(ReminderState::ALERTED),
+                              static_cast<int>(core.state()));
+        TEST_ASSERT_TRUE(core.consumeAlertStarted());
+        TEST_ASSERT_FALSE(core.consumeAlertStarted());
+        // 5. Snooze 15s -> cup away -> cup returns -> expires -> ALERTED again.
+        core.snooze(15000, 86000, true);
+        TEST_ASSERT_EQUAL_INT(static_cast<int>(ReminderState::SNOOZED),
+                              static_cast<int>(core.state()));
+        core.update(91000, false);
+        TEST_ASSERT_EQUAL_UINT32(10000u, core.remainingMs(100000));
+        core.update(100000, true);
+        core.update(110000, true);
+        TEST_ASSERT_EQUAL_INT(static_cast<int>(ReminderState::ALERTED),
+                              static_cast<int>(core.state()));
+        TEST_ASSERT_TRUE(core.consumeAlertStarted());
+        // 6. Drink confirmed -> resets to fresh 60s countdown.
+        core.onDrinkConfirmed(111000, true);
+        TEST_ASSERT_EQUAL_INT(static_cast<int>(ReminderState::COUNTING),
+                              static_cast<int>(core.state()));
+        TEST_ASSERT_EQUAL_UINT32(60000u, core.remainingMs(111000));
+        // 7. Pause today -> remains paused even after cup moves -> resume next day.
+        core.setPausedToday(true, 120000, true);
+        core.update(130000, false);
+        TEST_ASSERT_EQUAL_INT(static_cast<int>(ReminderState::PAUSED_TODAY),
+                              static_cast<int>(core.state()));
+        core.setPausedToday(false, 200000, true);
+        TEST_ASSERT_EQUAL_INT(static_cast<int>(ReminderState::COUNTING),
+                              static_cast<int>(core.state()));
+        outRem = core.remainingMs(210000);
+    };
+
+    uint32_t rem1 = 0;
+    uint32_t rem2 = 0;
+    runScenario(rem1);
+    runScenario(rem2);
+    TEST_ASSERT_EQUAL_UINT32(50000u, rem1);
+    TEST_ASSERT_EQUAL_UINT32(rem1, rem2);
+}
+
 }  // namespace
 
 int main(int, char**) {
@@ -203,5 +264,6 @@ int main(int, char**) {
     RUN_TEST(test_wraparound_elapsed_is_supported);
     RUN_TEST(test_zero_interval_and_zero_snooze_guards);
     RUN_TEST(test_remaining_ms_handles_uint32_wraparound_without_underflow);
+    RUN_TEST(test_deterministic_reminder_lifecycle_replay);
     return UNITY_END();
 }

@@ -4,6 +4,8 @@
 #include <cstring>
 #include <sys/stat.h>
 
+#include "HttpValidation.h"
+#include "ProtocolCore.h"
 #include "TimeManager.h"
 #include "hal_log.h"
 
@@ -24,7 +26,8 @@ void EventLogger::logDrink(const std::string& timestamp, float amountMl, float t
                            TimeManager* tm) {
     if (!_fsOk || !_queue) return;
     LogMessage message = {};
-    const std::string yearMonth = tm && tm->isSynced() ? tm->getYearMonth() : "unsynced";
+    const std::string rawYearMonth = tm && tm->isSynced() ? tm->getYearMonth() : "unsynced";
+    const std::string yearMonth = http_is_valid_log_month(rawYearMonth) ? rawYearMonth : "unsynced";
     std::strncpy(message.timestamp, timestamp.c_str(), sizeof(message.timestamp) - 1);
     std::strncpy(message.yearMonth, yearMonth.c_str(), sizeof(message.yearMonth) - 1);
     message.amountMl = amountMl;
@@ -48,14 +51,26 @@ void EventLogger::_taskLoop() {
     for (;;) {
         if (xQueueReceive(_queue, &message, portMAX_DELAY) != pdTRUE) continue;
         if (!lockFilesystem(pdMS_TO_TICKS(2000))) { _droppedCount++; continue; }
+        const char* safeMonth = http_is_valid_log_month(message.yearMonth) ? message.yearMonth : "unsynced";
+        char line[192] = {};
+        if (!proto_format_drink_log_line(message.timestamp, message.amountMl, message.totalMl,
+                                         line, sizeof(line))) {
+            _droppedCount++;
+            LOG_WARN("EventLog", "failed to format drink log entry");
+            unlockFilesystem();
+            continue;
+        }
         char path[64];
-        std::snprintf(path, sizeof(path), "/logfs/logs/drink-%s.jsonl", message.yearMonth);
+        std::snprintf(path, sizeof(path), "/logfs/logs/drink-%s.jsonl", safeMonth);
         FILE* file = std::fopen(path, "a");
         if (file) {
-            std::fprintf(file, "{\"ts\":\"%s\",\"ml\":%.0f,\"total\":%.0f}\n",
-                         message.timestamp, message.amountMl, message.totalMl);
+            if (std::fputs(line, file) == EOF) {
+                _droppedCount++;
+                LOG_WARN("EventLog", "failed to write %s", path);
+            } else {
+                LOG_INFO("EventLog", "%s", path);
+            }
             std::fclose(file);
-            LOG_INFO("EventLog", "%s", path);
         } else {
             _droppedCount++;
             LOG_WARN("EventLog", "failed to open %s", path);

@@ -579,6 +579,146 @@ void test_extreme_sensor_jitter_recovery_still_detects_subsequent_drink() {
     TEST_ASSERT_FLOAT_WITHIN(0.01f, 60.0f, sink.lastDrinkMl);
 }
 
+
+void test_extreme_float_subtraction_overflow_does_not_emit_false_event() {
+    DrinkDetectorCore detector;
+    RecordingSink sink;
+    DrinkDetectorConfig cfg;
+    detector.init(cfg, &sink);
+
+    // Establish huge finite reference weight.
+    const float huge = std::numeric_limits<float>::max() * 0.75f;
+    detector.update(sample(huge, huge, true), 100);
+    detector.update(sample(huge, huge, true), 200);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(DrinkDetectorState::CUP_STABLE),
+                          static_cast<int>(detector.getState()));
+
+    // Lift and return with finite extreme weight where difference overflows float to +inf.
+    detector.update(sample(0.0f, 0.0f, true), 300);
+    detector.update(sample(huge, huge, false), 400);
+    detector.update(sample(huge, -huge, true), 500);
+    TEST_ASSERT_EQUAL_INT(0, sink.drinkEvents);
+    TEST_ASSERT_EQUAL_INT(0, sink.refillEvents);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(DrinkDetectorState::CUP_STABLE),
+                          static_cast<int>(detector.getState()));
+}
+
+void test_deterministic_full_day_replay_multi_segment_series() {
+    struct Step {
+        uint32_t nowMs;
+        float weightG;
+        float stableG;
+        bool stable;
+        DrinkDetectorState expectedState;
+    };
+
+    const Step trace[] = {
+        // Segment 1: idle -> cup placed (450g) -> settles.
+        {1000,   0.0f,   0.0f, true,  DrinkDetectorState::NO_CUP},
+        {1200, 450.0f, 450.0f, false, DrinkDetectorState::CUP_UNSTABLE},
+        {2500, 450.0f, 450.0f, true,  DrinkDetectorState::CUP_STABLE},
+
+        // Segment 2: lift -> drink 120ml (450g -> 330g) -> put back & settle.
+        {5000,  10.0f,  10.0f, false, DrinkDetectorState::NO_CUP},
+        {6500, 332.0f, 332.0f, false, DrinkDetectorState::CUP_UNSTABLE},
+        {8000, 330.0f, 330.0f, true,  DrinkDetectorState::DRINK_CONFIRMED},
+        {8500, 330.0f, 330.0f, true,  DrinkDetectorState::CUP_STABLE},
+
+        // Segment 3: abnormal NaN/Inf spike & micro-jitter on table (no lift, no event).
+        {9000, std::numeric_limits<float>::quiet_NaN(), 330.0f, true, DrinkDetectorState::CUP_STABLE},
+        {9100, std::numeric_limits<float>::infinity(),  330.0f, true, DrinkDetectorState::CUP_STABLE},
+        {9200, 331.0f, 331.0f, false, DrinkDetectorState::POSSIBLE_DRINK},
+        {9800, 329.0f, 329.0f, true,  DrinkDetectorState::CUP_STABLE},
+
+        // Segment 4: lift -> tiny sip 8ml (< minDrinkDeltaMl=20) -> ignored, ref updated to 321g.
+        {12000,   5.0f,   5.0f, false, DrinkDetectorState::NO_CUP},
+        {13000, 321.0f, 321.0f, false, DrinkDetectorState::CUP_UNSTABLE},
+        {14500, 321.0f, 321.0f, true,  DrinkDetectorState::CUP_STABLE},
+
+        // Segment 5: lift -> refill +280g (321g -> 601g) -> REFILL_DETECTED.
+        {20000,   0.0f,   0.0f, true,  DrinkDetectorState::NO_CUP},
+        {23000, 601.0f, 601.0f, false, DrinkDetectorState::CUP_UNSTABLE},
+        {25000, 601.0f, 601.0f, true,  DrinkDetectorState::REFILL_DETECTED},
+        {25500, 601.0f, 601.0f, true,  DrinkDetectorState::CUP_STABLE},
+
+        // Segment 6: lift -> second drink 210ml (601g -> 391g) -> DRINK_CONFIRMED.
+        {30000,  20.0f,  20.0f, false, DrinkDetectorState::NO_CUP},
+        {32000, 391.0f, 391.0f, false, DrinkDetectorState::CUP_UNSTABLE},
+        {34000, 391.0f, 391.0f, true,  DrinkDetectorState::DRINK_CONFIRMED},
+
+        // Segment 7: immediate lift right from DRINK_CONFIRMED -> timeout (>120s) -> return at 200g (no drink).
+        {35000,   0.0f,   0.0f, true,  DrinkDetectorState::NO_CUP},
+        {160000,  0.0f,   0.0f, true,  DrinkDetectorState::NO_CUP},
+        {161000, 200.0f, 200.0f, false, DrinkDetectorState::CUP_UNSTABLE},
+        {162500, 200.0f, 200.0f, true,  DrinkDetectorState::CUP_STABLE},
+    };
+
+    struct RunResult {
+        int drinks = 0;
+        int refills = 0;
+        float totalMl = 0.0f;
+        float lastDrinkMl = 0.0f;
+        uint32_t handlerCount = 0;
+    };
+
+    auto executeReplay = [&](RunResult& out) {
+        DrinkDetectorCore detector;
+        DrinkDetectorEventHandler handler;
+        RecordingPersistence persistence;
+        RecordingEffects effects;
+        handler.init(&persistence, &effects);
+        handler.restore("2027-01-02");
+
+        struct Bridge : DrinkDetectorEventSink {
+            DrinkDetectorEventHandler* handler = nullptr;
+            int drinks = 0;
+            int refills = 0;
+            void onDrinkConfirmed(float amountMl) override {
+                ++drinks;
+                handler->onDrinkConfirmed(amountMl, "2027-01-02", "2027-01-02T10:00:00+08:00");
+            }
+            void onRefillDetected(float amountMl) override {
+                ++refills;
+                handler->onRefillDetected(amountMl);
+            }
+        } bridge;
+        bridge.handler = &handler;
+
+        DrinkDetectorConfig cfg;
+        detector.init(cfg, &bridge);
+        for (const auto& step : trace) {
+            detector.update(sample(step.weightG, step.stableG, step.stable), step.nowMs);
+            TEST_ASSERT_EQUAL_INT(static_cast<int>(step.expectedState),
+                                  static_cast<int>(detector.getState()));
+        }
+        out = {
+            bridge.drinks,
+            bridge.refills,
+            handler.getTodayTotalMl(),
+            handler.getLastDrinkMl(),
+            handler.getDrinkCountToday()
+        };
+    };
+
+    RunResult run1;
+    RunResult run2;
+    executeReplay(run1);
+    executeReplay(run2);
+
+    TEST_ASSERT_EQUAL_INT(2, run1.drinks);
+    TEST_ASSERT_EQUAL_INT(1, run1.refills);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 330.0f, run1.totalMl);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 210.0f, run1.lastDrinkMl);
+    TEST_ASSERT_EQUAL_UINT32(2u, run1.handlerCount);
+
+    // 100% deterministic across independent replays.
+    TEST_ASSERT_EQUAL_INT(run1.drinks, run2.drinks);
+    TEST_ASSERT_EQUAL_INT(run1.refills, run2.refills);
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, run1.totalMl, run2.totalMl);
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, run1.lastDrinkMl, run2.lastDrinkMl);
+    TEST_ASSERT_EQUAL_UINT32(run1.handlerCount, run2.handlerCount);
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_initial_cup_path_reaches_stable);
@@ -605,5 +745,7 @@ int main(int, char**) {
     RUN_TEST(test_event_handler_ignores_non_finite_and_non_positive_drink);
     RUN_TEST(test_event_handler_sanitizes_corrupted_restore_and_merge_snapshots);
     RUN_TEST(test_extreme_sensor_jitter_recovery_still_detects_subsequent_drink);
+    RUN_TEST(test_extreme_float_subtraction_overflow_does_not_emit_false_event);
+    RUN_TEST(test_deterministic_full_day_replay_multi_segment_series);
     return UNITY_END();
 }

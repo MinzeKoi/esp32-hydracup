@@ -1,4 +1,5 @@
 #include "TimeManager.h"
+#include "ProtocolCore.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -15,12 +16,10 @@ void onTimeSynced(struct timeval*) {
 }
 
 void configureTimezone(int offsetSeconds, int daylightSeconds) {
-    const int total = offsetSeconds + daylightSeconds;
-    const char sign = total >= 0 ? '-' : '+';
-    const int absolute = total >= 0 ? total : -total;
-    char tz[32];
-    std::snprintf(tz, sizeof(tz), "UTC%c%02d:%02d",
-                  sign, absolute / 3600, (absolute % 3600) / 60);
+    char tz[32] = {};
+    if (!proto_format_posix_tz(offsetSeconds, daylightSeconds, tz, sizeof(tz))) {
+        std::snprintf(tz, sizeof(tz), "UTC-00:00");
+    }
     setenv("TZ", tz, 1);
     tzset();
 }
@@ -78,28 +77,29 @@ std::string TimeManager::getISOTimestamp() const {
     if (!isSynced()) return "boot+" + std::to_string(hal_millis()) + "ms";
     struct tm local = {};
     if (!getLocalTm(local)) return "boot+" + std::to_string(hal_millis()) + "ms";
-    char value[40];
-    strftime(value, sizeof(value), "%Y-%m-%dT%H:%M:%S", &local);
-    const int offset = _tzOffsetSec + _dstOffsetSec;
-    const int absolute = offset >= 0 ? offset : -offset;
-    char zone[16];
-    std::snprintf(zone, sizeof(zone), "%c%02d:%02d", offset >= 0 ? '+' : '-',
-                  absolute / 3600, (absolute % 3600) / 60);
+    char value[40] = {};
+    if (strftime(value, sizeof(value), "%Y-%m-%dT%H:%M:%S", &local) == 0) {
+        return "boot+" + std::to_string(hal_millis()) + "ms";
+    }
+    char zone[16] = {};
+    if (!proto_format_iso_tz_offset(_tzOffsetSec, _dstOffsetSec, zone, sizeof(zone))) {
+        std::snprintf(zone, sizeof(zone), "+00:00");
+    }
     return std::string(value) + zone;
 }
 
 std::string TimeManager::getYearMonth() const {
     struct tm local = {};
     if (!getLocalTm(local)) return "unsynced";
-    char value[8];
-    strftime(value, sizeof(value), "%Y-%m", &local);
+    char value[12] = {};
+    if (strftime(value, sizeof(value), "%Y-%m", &local) == 0) return "unsynced";
     return value;
 }
 
 std::string TimeManager::getDateString() const {
     struct tm local = {};
     if (!getLocalTm(local)) return {};
-    char value[12];
-    strftime(value, sizeof(value), "%Y-%m-%d", &local);
+    char value[16] = {};
+    if (strftime(value, sizeof(value), "%Y-%m-%d", &local) == 0) return {};
     return value;
 }

@@ -17,6 +17,7 @@
 #include "HistoryMaintenance.h"
 #include "HttpValidation.h"
 #include "OtaUpdater.h"
+#include "ProtocolCore.h"
 #include "ReminderManager.h"
 #include "ScaleManager.h"
 #include "WiFiManager.h"
@@ -125,22 +126,29 @@ esp_err_t DashboardServer::_handleGet(httpd_req_t* request) {
     if (uri == "/api/auth/logout") { _sendJson(request, "{\"ok\":false,\"error\":\"method_not_allowed\"}", 405); return ESP_OK; }
     if (uri == "/api/widget") {
         const RuntimeSnapshot snapshot = _runtime ? _runtime->snapshot() : RuntimeSnapshot{};
-        cJSON* doc = cJSON_CreateObject(); cJSON_AddBoolToObject(doc, "ok", true);
-        cJSON_AddNumberToObject(doc, "today_total_ml", snapshot.todayTotalMl);
-        cJSON_AddNumberToObject(doc, "daily_goal_ml", snapshot.dailyGoalMl);
-        cJSON_AddNumberToObject(doc, "drink_count_today", snapshot.drinkCountToday);
-        cJSON_AddNumberToObject(doc, "last_drink_ml", snapshot.lastDrinkMl);
-        cJSON_AddStringToObject(doc, "last_drink_at", snapshot.lastDrinkAt);
-        cJSON_AddStringToObject(doc, "reminder_state", snapshot.reminderState);
-        cJSON_AddNumberToObject(doc, "next_reminder_sec", snapshot.nextReminderSec);
-        cJSON_AddStringToObject(doc, "cup_state_name", _cupStateStr(snapshot.cupState));
-        _sendJson(request, jsonString(doc)); cJSON_Delete(doc); return ESP_OK;
+        ProtoWidgetPayload payload;
+        payload.todayTotalMl = snapshot.todayTotalMl;
+        payload.dailyGoalMl = snapshot.dailyGoalMl;
+        payload.drinkCountToday = snapshot.drinkCountToday;
+        payload.lastDrinkMl = snapshot.lastDrinkMl;
+        payload.lastDrinkAt = snapshot.lastDrinkAt;
+        payload.reminderState = snapshot.reminderState;
+        payload.nextReminderSec = snapshot.nextReminderSec;
+        payload.cupStateName = _cupStateStr(snapshot.cupState);
+        char jsonBuf[512] = {};
+        if (!proto_format_widget_json(payload, jsonBuf, sizeof(jsonBuf))) {
+            _sendJson(request, "{\"ok\":false,\"error\":\"widget_serialize_failed\"}", 500);
+            return ESP_OK;
+        }
+        _sendJson(request, jsonBuf);
+        return ESP_OK;
     }
     if (uri == "/api/weight") {
         if (!_requireApiAuth(request, false)) return ESP_OK;
         const RuntimeSnapshot snapshot = _runtime ? _runtime->snapshot() : RuntimeSnapshot{};
         cJSON* doc = cJSON_CreateObject(); cJSON_AddBoolToObject(doc, "ok", true);
-        cJSON_AddNumberToObject(doc, "weight_g", _runtime && _runtime->isControlRunning() ? snapshot.weightGrams : _scale->getWeightGrams());
+        const float rawWeight = _runtime && _runtime->isControlRunning() ? snapshot.weightGrams : _scale->getWeightGrams();
+        cJSON_AddNumberToObject(doc, "weight_g", std::isfinite(rawWeight) ? rawWeight : 0.0);
         cJSON_AddNumberToObject(doc, "cup_state", static_cast<int>(snapshot.cupState));
         _sendJson(request, jsonString(doc)); cJSON_Delete(doc); return ESP_OK;
     }
@@ -229,7 +237,36 @@ esp_err_t DashboardServer::_handleGet(httpd_req_t* request) {
         if (_eventLogger && !_eventLogger->lockFilesystem(pdMS_TO_TICKS(2000))) { _sendJson(request, "{\"ok\":false,\"error\":\"logfs_busy\"}", 503); return ESP_OK; }
         char path[64]; std::snprintf(path, sizeof(path), "/logfs/logs/drink-%s.jsonl", month.c_str()); FILE* file = std::fopen(path, "r");
         std::string result = "{\"ok\":true,\"month\":\"" + month + "\",\"entries\":["; bool first = true; uint32_t skipped = 0;
-        if (file) { char line[256]; while (std::fgets(line, sizeof(line), file)) { std::string value(line); while (!value.empty() && (value.back() == '\n' || value.back() == '\r')) value.pop_back(); cJSON* entry = cJSON_Parse(value.c_str()); if (!entry) { ++skipped; continue; } char* encoded = cJSON_PrintUnformatted(entry); cJSON_Delete(entry); if (!encoded) { ++skipped; continue; } if (!first) result += ','; result += encoded; std::free(encoded); first = false; } std::fclose(file); }
+        if (file) {
+            char line[256];
+            while (std::fgets(line, sizeof(line), file)) {
+                const size_t rawLen = std::strlen(line);
+                if (rawLen == sizeof(line) - 1 && line[rawLen - 1] != '\n') {
+                    // Drain remainder of overlong corrupt line so it counts as a single skipped record.
+                    int ch = 0;
+                    while ((ch = std::fgetc(file)) != EOF && ch != '\n') {}
+                    ++skipped;
+                    continue;
+                }
+                std::string value(line, rawLen);
+                while (!value.empty() && (value.back() == '\n' || value.back() == '\r')) value.pop_back();
+                if (value.empty()) continue;
+                cJSON* entry = cJSON_ParseWithLength(value.c_str(), value.size());
+                if (!entry || !cJSON_IsObject(entry)) {
+                    if (entry) cJSON_Delete(entry);
+                    ++skipped;
+                    continue;
+                }
+                char* encoded = cJSON_PrintUnformatted(entry);
+                cJSON_Delete(entry);
+                if (!encoded) { ++skipped; continue; }
+                if (!first) result += ',';
+                result += encoded;
+                std::free(encoded);
+                first = false;
+            }
+            std::fclose(file);
+        }
         if (_eventLogger) _eventLogger->unlockFilesystem();
         result += "],\"skipped\":" + std::to_string(skipped) + "}";
         _sendJson(request, result); return ESP_OK;

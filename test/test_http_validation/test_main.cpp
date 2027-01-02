@@ -89,6 +89,32 @@ void test_drink_delta_range_handles_inf_and_negatives() {
     TEST_ASSERT_FALSE(http_is_valid_drink_delta_range(10.0f, NAN));
 }
 
+
+void test_cloud_origin_rejects_query_fragment_control_and_exact_limit() {
+    std::string out;
+    // Query, fragment, embedded whitespace, uppercase scheme, trailing dot.
+    TEST_ASSERT_FALSE(http_normalize_cloud_origin("https://" "example.com?a=1", out));
+    TEST_ASSERT_FALSE(http_normalize_cloud_origin("https://" "example.com#frag", out));
+    TEST_ASSERT_FALSE(http_normalize_cloud_origin("https://" "exa mple.com", out));
+    TEST_ASSERT_FALSE(http_normalize_cloud_origin("HTTPS://" "example.com", out));
+    TEST_ASSERT_FALSE(http_normalize_cloud_origin("https://" "example.com.", out));
+    TEST_ASSERT_FALSE(http_normalize_cloud_origin("https://" ".example.com", out));
+    TEST_ASSERT_FALSE(http_normalize_cloud_origin("https://" "example.com:abc", out));
+    TEST_ASSERT_FALSE(http_normalize_cloud_origin("https://" "example.com:-1", out));
+
+    // Exact boundary: 191 chars allowed, 192 chars rejected.
+    const std::string maxOk = "https://" + std::string(60, 'a') + "." +
+                              std::string(60, 'b') + "." + std::string(57, 'c') + ".com";
+    TEST_ASSERT_EQUAL_UINT32(191u, static_cast<uint32_t>(maxOk.size()));
+    TEST_ASSERT_TRUE(http_normalize_cloud_origin(maxOk, out));
+    TEST_ASSERT_EQUAL_STRING(maxOk.c_str(), out.c_str());
+
+    const std::string tooLong = "https://" + std::string(60, 'a') + "." +
+                                std::string(60, 'b') + "." + std::string(58, 'c') + ".com";
+    TEST_ASSERT_EQUAL_UINT32(192u, static_cast<uint32_t>(tooLong.size()));
+    TEST_ASSERT_FALSE(http_normalize_cloud_origin(tooLong, out));
+}
+
 }  // namespace
 
 int main(int, char**) {
@@ -100,5 +126,6 @@ int main(int, char**) {
     RUN_TEST(test_drink_delta_range_validation);
     RUN_TEST(test_cloud_origin_port_and_length_boundaries);
     RUN_TEST(test_drink_delta_range_handles_inf_and_negatives);
+    RUN_TEST(test_cloud_origin_rejects_query_fragment_control_and_exact_limit);
     return UNITY_END();
 }

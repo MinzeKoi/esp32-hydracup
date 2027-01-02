@@ -170,14 +170,17 @@ void DrinkDetectorCore::update(const DrinkDetectorObservation& observation,
                     _cupLifted = false;
                     const float prevRef = _prevStableWeight;
                     const float delta = prevRef - newStable;
+                    const float refillDelta = newStable - prevRef;
                     _prevStableWeight = newStable;
 
-                    if (delta >= _config.minDrinkDeltaMl &&
+                    if (std::isfinite(delta) &&
+                        delta >= _config.minDrinkDeltaMl &&
                         delta <= _config.maxDrinkDeltaMl) {
                         if (_sink) _sink->onDrinkConfirmed(delta);
                         _transitionTo(DrinkDetectorState::DRINK_CONFIRMED);
-                    } else if ((newStable - prevRef) >= _config.minDrinkDeltaMl) {
-                        if (_sink) _sink->onRefillDetected(newStable - prevRef);
+                    } else if (std::isfinite(refillDelta) &&
+                               refillDelta >= _config.minDrinkDeltaMl) {
+                        if (_sink) _sink->onRefillDetected(refillDelta);
                         _transitionTo(DrinkDetectorState::REFILL_DETECTED);
                     } else {
                         _transitionTo(DrinkDetectorState::CUP_STABLE);

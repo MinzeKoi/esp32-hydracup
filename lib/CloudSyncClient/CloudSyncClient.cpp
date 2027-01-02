@@ -484,8 +484,9 @@ bool CloudSyncClient::_syncOnce() {
     while (file && count < MAX_BATCH_EVENTS && std::fgets(line, sizeof(line), file)) {
         cJSON* event = cJSON_Parse(line);
         cJSON* seq = event ? cJSON_GetObjectItemCaseSensitive(event, "seq") : nullptr;
-        if (event && cJSON_IsNumber(seq) && seq->valuedouble > _ackedSequence) {
-            const uint64_t value = static_cast<uint64_t>(seq->valuedouble);
+        uint64_t value = 0;
+        if (event && cJSON_IsObject(event) && cJSON_IsNumber(seq) &&
+            proto_safe_double_to_u64(seq->valuedouble, value) && value > _ackedSequence) {
             maxSentSequence = std::max(maxSentSequence, value);
             cJSON_AddItemToArray(events, event);
             ++count;
@@ -919,8 +920,11 @@ bool CloudSyncClient::_rewriteOutbox(uint64_t ackedThroughSeq) {
     bool writeOk = true;
     while (std::fgets(line, sizeof(line), input)) {
         cJSON* event = cJSON_Parse(line);
-        cJSON* seq = event ? cJSON_GetObjectItemCaseSensitive(event, "seq") : nullptr;
-        const bool keep = !cJSON_IsNumber(seq) || seq->valuedouble > ackedThroughSeq;
+        cJSON* seq = (event && cJSON_IsObject(event))
+            ? cJSON_GetObjectItemCaseSensitive(event, "seq") : nullptr;
+        uint64_t seqValue = 0;
+        const bool validSeq = cJSON_IsNumber(seq) && proto_safe_double_to_u64(seq->valuedouble, seqValue);
+        const bool keep = event && cJSON_IsObject(event) && validSeq && seqValue > ackedThroughSeq;
         if (keep) {
             if (std::fputs(line, output) == EOF) writeOk = false;
             ++kept;
@@ -1004,8 +1008,9 @@ void CloudSyncClient::_loadSequenceAndCount() {
     while (file && std::fgets(line, sizeof(line), file)) {
         cJSON* event = cJSON_Parse(line);
         cJSON* seq = event ? cJSON_GetObjectItemCaseSensitive(event, "seq") : nullptr;
-        if (cJSON_IsNumber(seq) && seq->valuedouble >= 0) {
-            const uint64_t value = static_cast<uint64_t>(seq->valuedouble);
+        uint64_t value = 0;
+        if (event && cJSON_IsObject(event) && cJSON_IsNumber(seq) &&
+            proto_safe_double_to_u64(seq->valuedouble, value)) {
             fileMax = std::max(fileMax, value);
             if (value > _ackedSequence) ++count;
         }

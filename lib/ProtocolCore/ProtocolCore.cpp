@@ -1,9 +1,13 @@
 #include "ProtocolCore.h"
 
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 
 namespace {
+
+constexpr int64_t MIN_TZ_OFFSET_SEC = -12 * 3600;
+constexpr int64_t MAX_TZ_OFFSET_SEC = 14 * 3600;
 
 bool isAsciiDigit(char ch) {
     return ch >= '0' && ch <= '9';
@@ -32,6 +36,18 @@ int daysInMonth(int year, int month) {
     int maxDay = DAYS_BY_MONTH[month - 1];
     if (month == 2 && isLeapYear(year)) ++maxDay;
     return maxDay;
+}
+
+double sanitizeNonNegativeFloat(float value) {
+    if (!std::isfinite(value) || value <= 0.0f) return 0.0;
+    return static_cast<double>(value);
+}
+
+int64_t clampTzOffsetSeconds(int offsetSeconds, int daylightSeconds) {
+    int64_t total = static_cast<int64_t>(offsetSeconds) + static_cast<int64_t>(daylightSeconds);
+    if (total < MIN_TZ_OFFSET_SEC) return MIN_TZ_OFFSET_SEC;
+    if (total > MAX_TZ_OFFSET_SEC) return MAX_TZ_OFFSET_SEC;
+    return total;
 }
 
 }  // namespace
@@ -96,11 +112,13 @@ bool proto_extract_sha256(const char* text, const char* asset, char out[65]) {
                 }
                 const size_t nameLength = static_cast<size_t>(lineEnd - cursor);
                 if (nameLength == assetLength && std::memcmp(cursor, asset, assetLength) == 0) {
+                    char candidate[65] = {};
                     for (size_t i = 0; i < 64; ++i) {
                         if (!isHexChar(line[i])) return false;
-                        out[i] = toLowerHex(line[i]);
+                        candidate[i] = toLowerHex(line[i]);
                     }
-                    out[64] = '\0';
+                    candidate[64] = '\0';
+                    std::memcpy(out, candidate, sizeof(candidate));
                     return true;
                 }
             }
@@ -165,7 +183,9 @@ DailyRolloverAction proto_evaluate_daily_rollover(const std::string& activeDate,
                                                   const std::string& today,
                                                   const std::string& lastSettledKey) {
     if (!proto_is_valid_iso_date(today.c_str())) return DailyRolloverAction::NONE;
-    if (activeDate.empty()) return DailyRolloverAction::INIT_ACTIVE_DATE;
+    if (activeDate.empty() || !proto_is_valid_iso_date(activeDate.c_str())) {
+        return DailyRolloverAction::INIT_ACTIVE_DATE;
+    }
     if (today > activeDate) {
         return lastSettledKey != today
             ? DailyRolloverAction::SETTLE_AND_ADVANCE
@@ -180,5 +200,158 @@ DailyRolloverAction proto_evaluate_daily_rollover(const std::string& activeDate,
 bool proto_safe_double_to_u32(double value, uint32_t& out) {
     if (!std::isfinite(value) || value < 0.0 || value > 4294967295.0) return false;
     out = static_cast<uint32_t>(value);
+    return true;
+}
+
+bool proto_safe_double_to_u64(double value, uint64_t& out) {
+    // 2^64 is the smallest double outside uint64_t range; any finite double < 2^64 is safe.
+    if (!std::isfinite(value) || value < 0.0 || value >= 18446744073709551616.0) return false;
+    out = static_cast<uint64_t>(value);
+    return true;
+}
+
+bool proto_escape_json_string(const char* input, char* out, size_t outSize, size_t* written) {
+    if (written) *written = 0;
+    if (!out || outSize == 0) return false;
+    if (!input) {
+        out[0] = '\0';
+        return true;
+    }
+    size_t pos = 0;
+    auto appendChar = [&](char ch) -> bool {
+        if (pos + 1 >= outSize) return false;
+        out[pos++] = ch;
+        return true;
+    };
+    auto appendLiteral = [&](const char* literal, size_t len) -> bool {
+        if (pos + len >= outSize) return false;
+        std::memcpy(out + pos, literal, len);
+        pos += len;
+        return true;
+    };
+
+    for (const unsigned char* cursor = reinterpret_cast<const unsigned char*>(input);
+         *cursor != 0; ++cursor) {
+        const unsigned char ch = *cursor;
+        bool ok = true;
+        switch (ch) {
+            case '"':  ok = appendLiteral("\\\"", 2); break;
+            case '\\': ok = appendLiteral("\\\\", 2); break;
+            case '\b': ok = appendLiteral("\\b", 2); break;
+            case '\f': ok = appendLiteral("\\f", 2); break;
+            case '\n': ok = appendLiteral("\\n", 2); break;
+            case '\r': ok = appendLiteral("\\r", 2); break;
+            case '\t': ok = appendLiteral("\\t", 2); break;
+            default:
+                if (ch < 0x20) {
+                    static constexpr char HEX[] = "0123456789abcdef";
+                    const char esc[6] = {
+                        '\\', 'u', '0', '0',
+                        HEX[(ch >> 4) & 0x0F],
+                        HEX[ch & 0x0F]
+                    };
+                    ok = appendLiteral(esc, sizeof(esc));
+                } else {
+                    ok = appendChar(static_cast<char>(ch));
+                }
+                break;
+        }
+        if (!ok) {
+            out[0] = '\0';
+            if (written) *written = 0;
+            return false;
+        }
+    }
+    out[pos] = '\0';
+    if (written) *written = pos;
+    return true;
+}
+
+bool proto_format_drink_log_line(const char* timestamp, float amountMl, float totalMl,
+                                 char* out, size_t outSize) {
+    if (!out || outSize == 0) return false;
+    char escapedTs[96] = {};
+    if (!proto_escape_json_string(timestamp ? timestamp : "", escapedTs, sizeof(escapedTs))) {
+        out[0] = '\0';
+        return false;
+    }
+    const double safeAmount = sanitizeNonNegativeFloat(amountMl);
+    const double safeTotal = sanitizeNonNegativeFloat(totalMl);
+    const int n = std::snprintf(out, outSize,
+                                "{\"ts\":\"%s\",\"ml\":%.0f,\"total\":%.0f}\n",
+                                escapedTs, safeAmount, safeTotal);
+    if (n <= 0 || static_cast<size_t>(n) >= outSize) {
+        out[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
+bool proto_format_widget_json(const ProtoWidgetPayload& payload, char* out, size_t outSize) {
+    if (!out || outSize == 0) return false;
+    char escapedLastDrinkAt[96] = {};
+    char escapedReminderState[64] = {};
+    char escapedCupState[64] = {};
+    if (!proto_escape_json_string(payload.lastDrinkAt ? payload.lastDrinkAt : "",
+                                  escapedLastDrinkAt, sizeof(escapedLastDrinkAt)) ||
+        !proto_escape_json_string(payload.reminderState ? payload.reminderState : "",
+                                  escapedReminderState, sizeof(escapedReminderState)) ||
+        !proto_escape_json_string(payload.cupStateName ? payload.cupStateName : "unknown",
+                                  escapedCupState, sizeof(escapedCupState))) {
+        out[0] = '\0';
+        return false;
+    }
+    const double todayTotal = sanitizeNonNegativeFloat(payload.todayTotalMl);
+    const double lastDrink = sanitizeNonNegativeFloat(payload.lastDrinkMl);
+    const int n = std::snprintf(
+        out, outSize,
+        "{\"ok\":true,\"today_total_ml\":%.6g,\"daily_goal_ml\":%u,"
+        "\"drink_count_today\":%u,\"last_drink_ml\":%.6g,"
+        "\"last_drink_at\":\"%s\",\"reminder_state\":\"%s\","
+        "\"next_reminder_sec\":%u,\"cup_state_name\":\"%s\"}",
+        todayTotal,
+        static_cast<unsigned>(payload.dailyGoalMl),
+        static_cast<unsigned>(payload.drinkCountToday),
+        lastDrink,
+        escapedLastDrinkAt,
+        escapedReminderState,
+        static_cast<unsigned>(payload.nextReminderSec),
+        escapedCupState);
+    if (n <= 0 || static_cast<size_t>(n) >= outSize) {
+        out[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
+bool proto_format_posix_tz(int offsetSeconds, int daylightSeconds, char* out, size_t outSize) {
+    if (!out || outSize == 0) return false;
+    const int64_t total = clampTzOffsetSeconds(offsetSeconds, daylightSeconds);
+    const char sign = total >= 0 ? '-' : '+';
+    const uint32_t absSec = static_cast<uint32_t>(total >= 0 ? total : -total);
+    const int n = std::snprintf(out, outSize, "UTC%c%02u:%02u",
+                                sign,
+                                static_cast<unsigned int>(absSec / 3600u),
+                                static_cast<unsigned int>((absSec % 3600u) / 60u));
+    if (n <= 0 || static_cast<size_t>(n) >= outSize) {
+        out[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
+bool proto_format_iso_tz_offset(int offsetSeconds, int daylightSeconds, char* out, size_t outSize) {
+    if (!out || outSize == 0) return false;
+    const int64_t total = clampTzOffsetSeconds(offsetSeconds, daylightSeconds);
+    const char sign = total >= 0 ? '+' : '-';
+    const uint32_t absSec = static_cast<uint32_t>(total >= 0 ? total : -total);
+    const int n = std::snprintf(out, outSize, "%c%02u:%02u",
+                                sign,
+                                static_cast<unsigned int>(absSec / 3600u),
+                                static_cast<unsigned int>((absSec % 3600u) / 60u));
+    if (n <= 0 || static_cast<size_t>(n) >= outSize) {
+        out[0] = '\0';
+        return false;
+    }
     return true;
 }

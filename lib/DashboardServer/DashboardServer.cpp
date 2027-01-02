@@ -14,6 +14,7 @@
 #include "DiscordNotifier.h"
 #include "EventLogger.h"
 #include "HistoryMaintenance.h"
+#include "HttpValidation.h"
 #include "OtaUpdater.h"
 #include "ReminderManager.h"
 #include "ScaleManager.h"
@@ -50,42 +51,6 @@ std::string stringValue(cJSON* object, const char* key) {
     return value && cJSON_IsString(value) && value->valuestring ? value->valuestring : "";
 }
 
-bool normalizeCloudOrigin(const std::string& input, std::string& output) {
-    const auto isSpace = [](unsigned char value) { return std::isspace(value) != 0; };
-    auto first = std::find_if_not(input.begin(), input.end(), isSpace);
-    auto last = std::find_if_not(input.rbegin(), input.rend(), isSpace).base();
-    output = first < last ? std::string(first, last) : "";
-    while (!output.empty() && output.back() == '/') output.pop_back();
-    if (output.empty()) return true;
-    if (output.size() >= 192) return false;
-    constexpr size_t schemeLength = 8;
-    if (output.rfind("https://", 0) != 0 || output.size() == schemeLength) return false;
-    const std::string authority = output.substr(schemeLength);
-    if (authority.find_first_of("/?#@") != std::string::npos ||
-        std::any_of(authority.begin(), authority.end(), isSpace)) return false;
-    const size_t colon = authority.rfind(':');
-    if (colon != std::string::npos) {
-        if (authority.find(':') != colon || colon == 0 || colon + 1 == authority.size()) return false;
-        const std::string portText = authority.substr(colon + 1);
-        if (!std::all_of(portText.begin(), portText.end(), [](unsigned char value) { return std::isdigit(value) != 0; })) return false;
-        const unsigned long port = std::strtoul(portText.c_str(), nullptr, 10);
-        if (port == 0 || port > 65535) return false;
-    }
-    const std::string host = authority.substr(0, colon);
-    if (host.empty() || host.front() == '.' || host.back() == '.') return false;
-    bool labelStart = true;
-    bool previousHyphen = false;
-    for (unsigned char value : host) {
-        if (value == '.') {
-            if (labelStart || previousHyphen) return false;
-            labelStart = true; previousHyphen = false; continue;
-        }
-        if (!(std::isalnum(value) || value == '-')) return false;
-        if (labelStart && value == '-') return false;
-        labelStart = false; previousHyphen = value == '-';
-    }
-    return !labelStart && !previousHyphen;
-}
 }
 
 void DashboardServer::begin(ScaleManager& scale, ConfigManager& cfgMgr, AppState& state, AppConfig& cfg,
@@ -258,7 +223,7 @@ esp_err_t DashboardServer::_handleGet(httpd_req_t* request) {
     if (uri == "/api/logs") {
         if (!_requireApiAuth(request, false)) return ESP_OK;
         char rawQuery[64] = {}, monthValue[16] = {}; if (httpd_req_get_url_query_str(request, rawQuery, sizeof(rawQuery)) != ESP_OK || httpd_query_key_value(rawQuery, "month", monthValue, sizeof(monthValue)) != ESP_OK) { _sendJson(request, "{\"ok\":false,\"error\":\"month parameter required\"}", 400); return ESP_OK; }
-        const std::string month(monthValue); bool valid = month == "unsynced" || (month.size() == 7 && month[4] == '-' && month[5] >= '0' && month[5] <= '1' && month[6] >= '0' && month[6] <= '9');
+        const std::string month(monthValue); const bool valid = http_is_valid_log_month(month);
         if (!valid || !_logFsOk) { _sendJson(request, valid ? "{\"ok\":false,\"error\":\"logfs unavailable\"}" : "{\"ok\":false,\"error\":\"invalid month\"}", valid ? 503 : 400); return ESP_OK; }
         if (_eventLogger && !_eventLogger->lockFilesystem(pdMS_TO_TICKS(2000))) { _sendJson(request, "{\"ok\":false,\"error\":\"logfs_busy\"}", 503); return ESP_OK; }
         char path[64]; std::snprintf(path, sizeof(path), "/logfs/logs/drink-%s.jsonl", month.c_str()); FILE* file = std::fopen(path, "r");
@@ -427,7 +392,7 @@ esp_err_t DashboardServer::_handlePost(httpd_req_t* request) {
         std::string normalizedCloudOrigin;
         if (has(doc, "cloudBaseUrl") &&
             (!cJSON_IsString(cJSON_GetObjectItem(doc, "cloudBaseUrl")) ||
-             !normalizeCloudOrigin(stringValue(doc, "cloudBaseUrl"), normalizedCloudOrigin))) {
+             !http_normalize_cloud_origin(stringValue(doc, "cloudBaseUrl"), normalizedCloudOrigin))) {
             cJSON_Delete(doc); _sendJson(request, "{\"ok\":false,\"error\":\"cloudBaseUrl must be an HTTPS origin\"}", 400); return ESP_OK;
         }
         const bool cloudWillBeEnabled = boolean(doc, "cloudEnabled")
@@ -449,6 +414,15 @@ esp_err_t DashboardServer::_handlePost(httpd_req_t* request) {
             (has(doc, "cloudBaseUrl") && cloudOriginAfterUpdate != _cfg->cloudBaseUrl);
         if (cloudConnectionWillChange && _cloudSync && _cloudSync->historyBackfillRunning()) {
             cJSON_Delete(doc); _sendJson(request, "{\"ok\":false,\"error\":\"history_backfill_in_progress\"}", 409); return ESP_OK;
+        }
+        const float minDrinkAfterUpdate = number(doc, "minDrinkDeltaMl")
+            ? static_cast<float>(std::clamp(cJSON_GetObjectItem(doc, "minDrinkDeltaMl")->valuedouble, 5.0, 100.0))
+            : _cfg->minDrinkDeltaMl;
+        const float maxDrinkAfterUpdate = number(doc, "maxDrinkDeltaMl")
+            ? static_cast<float>(std::clamp(cJSON_GetObjectItem(doc, "maxDrinkDeltaMl")->valuedouble, 50.0, 1000.0))
+            : _cfg->maxDrinkDeltaMl;
+        if (!http_is_valid_drink_delta_range(minDrinkAfterUpdate, maxDrinkAfterUpdate)) {
+            cJSON_Delete(doc); _sendJson(request, "{\"ok\":false,\"error\":\"minDrinkDeltaMl must not exceed maxDrinkDeltaMl\"}", 400); return ESP_OK;
         }
         const RuntimeSnapshot live = _runtime ? _runtime->snapshot() : RuntimeSnapshot{};
         if (_runtime && _runtime->isControlRunning()) {

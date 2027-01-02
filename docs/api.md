@@ -5,7 +5,7 @@
 - 所有端點回應 JSON
 - 成功：`{"ok": true, ...}`
 - 失敗：`{"ok": false, "error": "<message>"}`
-- Normal Mode 的頁面與資料 API 需要登入；未登入頁面回到 `/login`，未登入 API 回 `401`
+- Normal Mode 的頁面與資料 API 原則上需要登入（唯讀摘要端點 `GET /api/widget` 例外）；未登入頁面回到 `/login`，未登入 API 回 `401`
 - 狀態變更的 `POST` API 需要 `X-CSRF-Token`；登入前使用每次開機的 token，登入後使用 session 綁定 token
 - session 是裝置端單一有效 session，新登入會取代舊 session；idle timeout 30 分鐘、absolute timeout 24 小時
 - 管理密碼以 PBKDF2-HMAC-SHA256 雜湊儲存，不會由 API 回傳
@@ -70,6 +70,28 @@ Normal Mode 下運行，ESP32 連上 WiFi 後提供。
 
 ---
 
+### `GET /api/widget`
+
+免登入的唯讀摘要端點，供桌面小工具或狀態列輪詢當日飲水進度與提醒狀態。
+
+**回應**
+
+```json
+{
+  "ok": true,
+  "today_total_ml": 1250.0,
+  "daily_goal_ml": 2000,
+  "drink_count_today": 5,
+  "last_drink_ml": 230.0,
+  "last_drink_at": "2025-02-18T15:45:20+08:00",
+  "reminder_state": "counting",
+  "next_reminder_sec": 1800,
+  "cup_state_name": "stable"
+}
+```
+
+---
+
 ### `GET /api/weight`
 
 取得目前秤重與杯子狀態。
@@ -124,7 +146,7 @@ Normal Mode 下運行，ESP32 連上 WiFi 後提供。
   "drink_count_today": 5,
   "last_drink_ml": 230.0,
   "next_reminder_sec": 1800,
-  "reminder_state": "COUNTING",
+  "reminder_state": "counting",
   "last_drink_at": "2025-02-18T15:45:20+08:00",
   "cloud_configured": true,
   "cloud_last_ok": true,
@@ -171,7 +193,7 @@ Normal Mode 下運行，ESP32 連上 WiFi 後提供。
 | `drink_count_today` | uint32 | 今日飲水次數 |
 | `last_drink_ml` | float | 上次飲水量（ml） |
 | `next_reminder_sec` | uint32 | 下次提醒倒數（秒） |
-| `reminder_state` | string | `ReminderCore` 狀態名稱，如 `COUNTING`、`ALERTED`、`SNOOZED` |
+| `reminder_state` | string | `ReminderCore` 狀態名稱，如 `counting`、`alerted`、`snoozed`、`waiting_for_cup`、`paused_cup_away`、`paused_today`、`disabled` |
 | `last_drink_at` | string | 上次飲水時間戳（ISO-8601 或未同步時的 `boot+<ms>ms`） |
 | `cloud_configured` | bool | Cloud sync 已設定（`cloudEnabled` + `cloudBaseUrl`） |
 | `cloud_last_ok` | bool | 最近一次雲端同步是否成功 |
@@ -229,8 +251,8 @@ Normal Mode 下運行，ESP32 連上 WiFi 後提供。
   "buzzerDurationMs": 150,
   "buzzerVolumePercent": 50,
   "ntpEnabled": true,
-  "ntpServer1": "pool.ntp.org",
-  "ntpServer2": "time.google.com",
+  "ntpServer1": "ntp.aliyun.com",
+  "ntpServer2": "ntp.tencent.com",
   "timezoneOffsetSec": 28800,
   "mqttEnabled": false,
   "mqttBrokerHost": "",
@@ -273,8 +295,8 @@ raw token；raw token 只存在裝置 NVS，不會透過任何 API 回傳。`tim
   "buzzerDurationMs": 150,
   "buzzerVolumePercent": 70,
   "ntpEnabled": true,
-  "ntpServer1": "pool.ntp.org",
-  "ntpServer2": "time.google.com",
+  "ntpServer1": "ntp.aliyun.com",
+  "ntpServer2": "ntp.tencent.com",
   "timezoneOffsetSec": 28800,
   "wifiSsid": "MyWiFi",
   "wifiPassword": "newpassword",
@@ -300,7 +322,7 @@ raw token；raw token 只存在裝置 NVS，不會透過任何 API 回傳。`tim
 裝置時區必須是 `timezoneOffsetSec = 28800`（UTC+8），否則回 `400`；詳見
 [configuration.md](guides/configuration.md#cloud-sync)。
 
-WiFi、NTP、MQTT 或進階感測器設定有異動時，回應會要求重新啟動。
+`minDrinkDeltaMl` 不可大於 `maxDrinkDeltaMl`，否則回 `400`。WiFi、NTP、MQTT 或進階感測器設定有異動時，回應會要求重新啟動。
 
 **回應**
 

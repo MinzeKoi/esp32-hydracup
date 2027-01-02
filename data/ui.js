@@ -67,8 +67,12 @@
       }
       return fetch(url, options).finally(function () { if (timer) clearTimeout(timer); });
     }).then(function (response) {
-      if (response.status === 401 && url.indexOf('/api/auth/login') !== 0)
-        redirectToLogin();
+      if (response.status === 401 && url.indexOf('/api/auth/login') !== 0) {
+        return response.clone().json().catch(function () { return null; }).then(function (data) {
+          if (!data || data.error !== 'invalid_credentials') redirectToLogin();
+          return response;
+        });
+      }
       return response;
     });
   };

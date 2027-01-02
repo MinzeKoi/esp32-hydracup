@@ -68,8 +68,8 @@ HX711 讀值先經過 10 筆 moving average；系統每 100 ms 取樣一次，�
 | 設定 | API 欄位 | 預設值 | 說明 |
 |------|---------|-------|------|
 | 啟用 NTP | `ntpEnabled` | true | 關閉後時間戳將無效 |
-| NTP 伺服器 1 | `ntpServer1` | `"pool.ntp.org"` | 主要 NTP 伺服器 |
-| NTP 伺服器 2 | `ntpServer2` | `"time.google.com"` | 備用 NTP 伺服器 |
+| NTP 伺服器 1 | `ntpServer1` | `"ntp.aliyun.com"` | 主要 NTP 伺服器 |
+| NTP 伺服器 2 | `ntpServer2` | `"ntp.tencent.com"` | 備用 NTP 伺服器（`TimeManager` 另會自動掛載第 3 個後備伺服器 `pool.ntp.org` 或 `ntp.aliyun.com`） |
 | 時區偏移 | `timezoneOffsetSec` | `28800`（UTC+8） | 實際生效的 UTC 偏移秒數；`POST /api/config` 唯一可調整的時區欄位 |
 
 **時區設定**：實際的 UTC 偏移由 `timezoneOffsetSec`（預設 +28800，即 UTC+8）與

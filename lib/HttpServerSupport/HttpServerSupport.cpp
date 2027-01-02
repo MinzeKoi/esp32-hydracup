@@ -46,12 +46,14 @@ std::string http_client_ip(httpd_req_t* request) {
 void http_send(httpd_req_t* request, const char* contentType, const std::string& body, int status) {
     httpd_resp_set_type(request, contentType);
     httpd_resp_set_hdr(request, "Cache-Control", "no-store");
-    if (status == 302) httpd_resp_set_status(request, "302 Found");
+    if (status == 202) httpd_resp_set_status(request, "202 Accepted");
+    else if (status == 302) httpd_resp_set_status(request, "302 Found");
     else if (status == 301) httpd_resp_set_status(request, "301 Moved Permanently");
     else if (status == 400) httpd_resp_set_status(request, "400 Bad Request");
     else if (status == 401) httpd_resp_set_status(request, "401 Unauthorized");
     else if (status == 403) httpd_resp_set_status(request, "403 Forbidden");
     else if (status == 404) httpd_resp_set_status(request, "404 Not Found");
+    else if (status == 405) httpd_resp_set_status(request, "405 Method Not Allowed");
     else if (status == 409) httpd_resp_set_status(request, "409 Conflict");
     else if (status == 429) httpd_resp_set_status(request, "429 Too Many Requests");
     else if (status == 500) httpd_resp_set_status(request, "500 Internal Server Error");

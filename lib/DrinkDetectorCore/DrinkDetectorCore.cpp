@@ -180,8 +180,16 @@ void DrinkDetectorCore::update(const DrinkDetectorObservation& observation,
 
         case DrinkDetectorState::DRINK_CONFIRMED:
         case DrinkDetectorState::REFILL_DETECTED:
-            _prevStableWeight = observation.stableWeightGrams;
-            _transitionTo(DrinkDetectorState::CUP_STABLE);
+            if (weight < threshold) {
+                _cupLifted = true;
+                _cupLiftedAtMs = nowMs;
+                _transitionTo(DrinkDetectorState::NO_CUP);
+            } else if (!observation.scaleStable) {
+                _transitionTo(DrinkDetectorState::POSSIBLE_DRINK);
+            } else {
+                _prevStableWeight = observation.stableWeightGrams;
+                _transitionTo(DrinkDetectorState::CUP_STABLE);
+            }
             break;
     }
 }

@@ -49,8 +49,8 @@
 #define DEFAULT_DAILY_GOAL_ML          2000
 
 // NTP defaults
-#define DEFAULT_NTP_SERVER1    "pool.ntp.org"
-#define DEFAULT_NTP_SERVER2    "time.google.com"
+#define DEFAULT_NTP_SERVER1    "ntp.aliyun.com"
+#define DEFAULT_NTP_SERVER2    "ntp.tencent.com"
 #define DEFAULT_TIMEZONE       "Asia/Taipei"
 #define DEFAULT_TZ_OFFSET_SEC  (8 * 3600)
 #define DEFAULT_DST_OFFSET_SEC 0

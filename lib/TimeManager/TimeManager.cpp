@@ -10,6 +10,10 @@
 namespace {
 constexpr const char* TAG = "NTP";
 
+void onTimeSynced(struct timeval*) {
+    LOG_INFO(TAG, "SNTP synced");
+}
+
 void configureTimezone(int offsetSeconds, int daylightSeconds) {
     const int total = offsetSeconds + daylightSeconds;
     const char sign = total >= 0 ? '-' : '+';
@@ -27,24 +31,33 @@ void TimeManager::init(const AppConfig& cfg) {
     _dstOffsetSec = cfg.daylightOffsetSec;
     _ntpServer1 = cfg.ntpServer1;
     _ntpServer2 = cfg.ntpServer2;
+    _ntpFallback = (_ntpServer1 != "ntp.aliyun.com" && _ntpServer2 != "ntp.aliyun.com")
+        ? "ntp.aliyun.com"
+        : "pool.ntp.org";
     configureTimezone(_tzOffsetSec, _dstOffsetSec);
     esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
-    esp_sntp_setservername(0, _ntpServer1.c_str());
-    esp_sntp_setservername(1, _ntpServer2.c_str());
+    esp_sntp_set_time_sync_notification_cb(&onTimeSynced);
+    uint8_t slot = 0;
+    if (!_ntpServer1.empty()) esp_sntp_setservername(slot++, _ntpServer1.c_str());
+    if (!_ntpServer2.empty()) esp_sntp_setservername(slot++, _ntpServer2.c_str());
+    if (!_ntpFallback.empty() && slot < 3) esp_sntp_setservername(slot++, _ntpFallback.c_str());
     esp_sntp_init();
     _initialized = true;
     _lastSyncMs = hal_millis();
-    LOG_INFO(TAG, "SNTP configured offset=%d servers=%s/%s",
-             _tzOffsetSec + _dstOffsetSec, _ntpServer1.c_str(), _ntpServer2.c_str());
+    LOG_INFO(TAG, "SNTP configured offset=%d servers=%s/%s/%s",
+             _tzOffsetSec + _dstOffsetSec, _ntpServer1.c_str(), _ntpServer2.c_str(),
+             _ntpFallback.c_str());
 }
 
 void TimeManager::update() {
     if (!_initialized) return;
-    if (hal_millis() - _lastSyncMs >= RESYNC_INTERVAL_MS) {
+    const bool synced = isSynced();
+    const uint32_t interval = synced ? RESYNC_INTERVAL_MS : UNSYNCED_RETRY_INTERVAL_MS;
+    if (hal_millis() - _lastSyncMs >= interval) {
         esp_sntp_stop();
         esp_sntp_init();
         _lastSyncMs = hal_millis();
-        LOG_INFO(TAG, "periodic resync triggered");
+        LOG_INFO(TAG, "%s", synced ? "periodic resync triggered" : "unsynced retry triggered");
     }
 }
 

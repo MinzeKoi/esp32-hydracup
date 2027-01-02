@@ -406,7 +406,54 @@ void test_refill_above_drink_maximum_keeps_existing_refill_rule() {
     TEST_ASSERT_FLOAT_WITHIN(0.01f, 250.0f, sink.lastRefillMl);
 }
 
-int main(int argc, char** argv) {
+void test_immediate_lift_after_drink_confirmed_tracks_next_drink() {
+    RecordingSink sink;
+    DrinkDetectorCore detector;
+    detector.init(DrinkDetectorConfig{}, &sink);
+    uint32_t nowMs = 0;
+    initializeAtStableCup(detector, nowMs, 300.0f);
+
+    detector.update(sample(0.0f, 0.0f, false), nowMs++);
+    detector.update(sample(240.0f, 240.0f, true), nowMs++);
+    detector.update(sample(240.0f, 240.0f, true), nowMs++);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(DrinkDetectorState::DRINK_CONFIRMED),
+                          static_cast<int>(detector.getState()));
+
+    detector.update(sample(0.0f, 0.0f, false), nowMs++);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(DrinkDetectorState::NO_CUP),
+                          static_cast<int>(detector.getState()));
+
+    detector.update(sample(190.0f, 190.0f, true), nowMs++);
+    detector.update(sample(190.0f, 190.0f, true), nowMs++);
+    TEST_ASSERT_EQUAL_INT(2, sink.drinkEvents);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 50.0f, sink.lastDrinkMl);
+}
+
+void test_immediate_instability_after_refill_preserves_reference_weight() {
+    RecordingSink sink;
+    DrinkDetectorCore detector;
+    detector.init(DrinkDetectorConfig{}, &sink);
+    uint32_t nowMs = 0;
+    initializeAtStableCup(detector, nowMs, 150.0f);
+
+    detector.update(sample(0.0f, 0.0f, false), nowMs++);
+    detector.update(sample(260.0f, 260.0f, true), nowMs++);
+    detector.update(sample(260.0f, 260.0f, true), nowMs++);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(DrinkDetectorState::REFILL_DETECTED),
+                          static_cast<int>(detector.getState()));
+
+    detector.update(sample(255.0f, 0.0f, false), nowMs++);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(DrinkDetectorState::POSSIBLE_DRINK),
+                          static_cast<int>(detector.getState()));
+
+    detector.update(sample(0.0f, 0.0f, false), nowMs++);
+    detector.update(sample(210.0f, 210.0f, true), nowMs++);
+    detector.update(sample(210.0f, 210.0f, true), nowMs++);
+    TEST_ASSERT_EQUAL_INT(1, sink.drinkEvents);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 50.0f, sink.lastDrinkMl);
+}
+
+int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_initial_cup_path_reaches_stable);
     RUN_TEST(test_weight_change_without_lift_does_not_create_event);
@@ -424,5 +471,7 @@ int main(int argc, char** argv) {
     RUN_TEST(test_event_handler_merges_pre_restore_snapshot);
     RUN_TEST(test_event_handler_refill_only_publishes_status);
     RUN_TEST(test_refill_above_drink_maximum_keeps_existing_refill_rule);
+    RUN_TEST(test_immediate_lift_after_drink_confirmed_tracks_next_drink);
+    RUN_TEST(test_immediate_instability_after_refill_preserves_reference_weight);
     return UNITY_END();
 }
